@@ -531,6 +531,7 @@ class ToonRootGUI:
         self.ip_var = tk.StringVar()
         self.ip_combo = ttk.Combobox(ip_frame, textvariable=self.ip_var, width=22)
         self.ip_combo.grid(row=0, column=1, sticky="w", padx=4, pady=4)
+        self.ip_combo.bind("<<ComboboxSelected>>", lambda _e: self._run_preflight_checks(user_initiated=True))
         ttk.Button(ip_frame, text="Ververs IP's", command=self._on_refresh_ips).grid(
             row=0, column=2, sticky="w", padx=4, pady=4
         )
@@ -596,12 +597,12 @@ class ToonRootGUI:
         self.btn_relaunch_admin.pack(side="left")
         ttk.Button(
             fix_row,
-            text="Poort 53 Diagnose",
+            text="DNS & Poort Hulp",
             command=self._diagnose_port_53,
         ).pack(side="left", padx=(6, 0))
         ttk.Button(
             fix_row,
-            text="Firewall-regels Toevoegen",
+            text="Windows Firewall Openzetten",
             command=self._add_firewall_rules,
         ).pack(side="left", padx=(6, 0))
         self.btn_sync_vlan_dns = ttk.Button(
@@ -619,9 +620,11 @@ class ToonRootGUI:
 
         btn_row = ttk.Frame(checks_box, style="Card.TFrame")
         btn_row.pack(fill="x", pady=(8, 0))
-        ttk.Button(btn_row, text="Draai Preflight Checks Opnieuw", command=self._run_preflight_checks).pack(
-            side="left"
-        )
+        ttk.Button(
+            btn_row,
+            text="Controleer Alles Opnieuw",
+            command=lambda: self._run_preflight_checks(user_initiated=True),
+        ).pack(side="left")
         ttk.Button(
             btn_row,
             text="Volgende: Stap 2 (Router / Wi-Fi) ->",
@@ -1458,30 +1461,118 @@ class ToonRootGUI:
     def _diagnose_port_53(self) -> None:
         owners = get_port_owners(53, "udp")
         selected_ip = self.ip_var.get().strip()
+        is_admin = is_windows_admin()
         ok53, bind_host, msg53 = resolve_dns_bind_ip(selected_ip)
-        lines = [
-            f"Admin-rechten: {'JA' if is_windows_admin() else 'NEE'}",
-            f"DNS-bind test: {'OK (' + bind_host + ')' if ok53 else 'GEBLOKKEERD'} — {msg53}",
+        ok31080, _, msg31080 = resolve_bind_ip(31080, "tcp", selected_ip)
+        try:
+            pl_port = parse_port(self.payload_port_var.get(), 1024, 65535)
+        except ValueError:
+            pl_port = 8081
+        okpl, _, msgpl = resolve_bind_ip(pl_port, "tcp", selected_ip)
+
+        if ok53 and ok31080 and okpl:
+            if bind_host == "0.0.0.0":
+                verdict = (
+                    "ALLES IN ORDE\n"
+                    f"• DNS (poort 53), Service Center (31080) en Payload ({pl_port}) zijn vrij en bruikbaar.\n"
+                    "• Je hoeft hier niets aan te passen."
+                )
+            else:
+                verdict = (
+                    "ALLES IN ORDE (met slimme uitwijkroute)\n"
+                    f"• Een andere Windows-dienst gebruikt alle adressen tegelijk (0.0.0.0:53), maar deze app "
+                    f"kan poort 53 wél exclusief openen op jouw gekozen Laptop-IP ({bind_host}).\n"
+                    "• Ook poort 31080 en {pl_port} zijn beschikbaar. Je kunt dus gewoon doorgaan!"
+                ).format(pl_port=pl_port)
+        elif not is_admin and not ok53 and "toegang geweigerd" in msg53.lower():
+            verdict = (
+                "ACTIE NODIG: Beheerdersrechten (Administrator) vereist\n"
+                "• Windows staat gewone gebruikersprogramma's niet toe om DNS-poort 53 te gebruiken.\n"
+                "• Oplossing: klik hieronder op 'Herstart als Administrator' (of start via start_toon_root.bat)."
+            )
+        else:
+            joined_owners = " ".join(owners).lower()
+            hints: list[str] = []
+            if "svchost" in joined_owners:
+                hints.append("• 'svchost.exe' is meestal Windows 'Internet Connection Sharing (SharedAccess)' of Hyper-V/WSL.")
+            if any(k in joined_owners for k in ("wsl", "vmmem", "vmms", "docker")):
+                hints.append("• WSL2, Hyper-V of Docker lijkt poort 53 te gebruiken.")
+            if any(k in joined_owners for k in ("adguard", "nextdns", "tailscale", "acrylic", "unbound", "dnscrypt")):
+                hints.append("• Een lokale VPN of DNS-adblocker houdt poort 53 vast — pauzeer die tijdelijk tijdens het rooten.")
+            if not hints:
+                hints.append("• Sluit eventuele actieve VPN's, adblockers, lokale DNS-tools of Hyper-V/ICS-hotspots.")
+            if not is_admin:
+                hints.append("• Tip: start ook als Administrator om precies te zien welk programma de poort vasthoudt.")
+            verdict = (
+                "PROBLEEM GEVONDEN: Een benodigde poort wordt geblokkeerd\n"
+                + "\n".join(hints)
+            )
+
+        tech_lines = [
+            f"Beheerdersrechten (Admin): {'Ja' if is_admin else 'Nee'}",
+            f"Gekozen Laptop-IP: {selected_ip or '(geen)'}",
+            f"DNS (UDP 53): {'OK via ' + bind_host if ok53 else 'GEBLOKKEERD'} — {msg53}",
+            f"Service Center (TCP 31080): {'OK' if ok31080 else 'GEBLOKKEERD'} — {msg31080}",
+            f"Payload (TCP {pl_port}): {'OK' if okpl else 'GEBLOKKEERD'} — {msgpl}",
             "",
-            "Gevonden processen op UDP/53:" if owners else "Geen proces-eigenaar zichtbaar via netstat (start als Admin om systeemprocessen/services te zien).",
+            "Processen op UDP/53:" if owners else "Geen proces-eigenaar gevonden (start als Admin om systeemdiensten te zien).",
         ]
-        lines.extend(f"  • {o}" for o in owners)
-        lines.extend(
+        tech_lines.extend(f"  • {o}" for o in owners)
+        tech_lines.extend(
             [
                 "",
-                "Veelvoorkomende oorzaken op Windows 10/11:",
-                "1. Geen Administrator-rechten -> klik op 'Herstart als Administrator'.",
-                "2. Internet Connection Sharing (service 'SharedAccess') / WSL2 / Hyper-V -> houdt 0.0.0.0:53 of vSwitch:53 bezet.",
-                "3. Lokale DNS-tool (AdGuard, Pi-hole, NextDNS, Tailscale MagicDNS, Docker, Acrylic) -> tijdelijk pauzeren.",
-                "",
-                "Handige PowerShell-commando's (als Administrator):",
+                "Eventuele PowerShell-commando's (als Administrator):",
                 "  Get-NetUDPEndpoint -LocalPort 53 | Select-Object LocalAddress, OwningProcess",
-                "  Stop-Service SharedAccess  # (alleen als Internet Connection Sharing actief is)",
+                "  Stop-Service SharedAccess  # alleen nodig als Windows Internet Connection Sharing blokkeert",
             ]
         )
-        report = "\n".join(lines)
-        self._append_log("Poort 53 diagnose:\n" + report)
-        messagebox.showinfo("Poort 53 Diagnose", report)
+
+        full_report = verdict + "\n\n--- Technische details (voor support) ---\n" + "\n".join(tech_lines)
+        self._append_log("DNS & Poort Hulp:\n" + full_report)
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("DNS & Poorten Hulp")
+        dlg.geometry("700x480")
+        dlg.transient(self.root)
+
+        summary_box = tk.Text(
+            dlg,
+            wrap="word",
+            bg="#f8fafc",
+            fg="#0f172a",
+            font=("Segoe UI", 10),
+            padx=12,
+            pady=10,
+            highlightthickness=1,
+            highlightbackground="#cbd5e1",
+        )
+        summary_box.tag_configure("heading", font=("Segoe UI", 11, "bold"), foreground="#0f172a")
+        summary_box.tag_configure("tech", font=("Consolas", 9), foreground="#334155")
+        summary_box.insert("1.0", verdict + "\n\n", "heading")
+        summary_box.insert("end", "Technische details (alleen nodig bij verder uitzoeken):\n", "heading")
+        summary_box.insert("end", "\n".join(tech_lines), "tech")
+        self._make_text_readonly_copyable(summary_box)
+        summary_box.pack(fill="both", expand=True, padx=10, pady=(10, 6))
+
+        btns = ttk.Frame(dlg, padding=10)
+        btns.pack(fill="x")
+        if not is_admin:
+            ttk.Button(
+                btns,
+                text="Herstart als Administrator",
+                command=lambda: (dlg.destroy(), self._relaunch_as_admin()),
+                style="Primary.TButton",
+            ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            btns,
+            text="Kopieer rapport",
+            command=lambda: (
+                self.root.clipboard_clear(),
+                self.root.clipboard_append(full_report),
+                self.set_status("Poort-rapport gekopieerd naar klembord."),
+            ),
+        ).pack(side="left")
+        ttk.Button(btns, text="Sluiten", command=dlg.destroy).pack(side="right")
 
     def _add_firewall_rules(self, *, ask_confirm: bool = True, refresh_after: bool = True) -> bool:
         if os.name != "nt":
@@ -1532,19 +1623,35 @@ class ToonRootGUI:
                 messagebox.showerror("Firewall-fout", proc.stderr or proc.stdout or "Onbekende fout")
                 return False
 
-            subprocess.Popen(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    f"Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command','{netsh_cmds.replace(chr(39), chr(39)*2)}'",
-                ],
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            self._append_log("Firewall-regels aangevraagd via Administrator-UAC.")
-            self.set_status("Firewall-regels toegevoegd via Administrator-prompt.")
+            def _run_uac_wait() -> None:
+                proc_uac = subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        f"Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command','{netsh_cmds.replace(chr(39), chr(39)*2)}'",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                def _after_uac() -> None:
+                    if proc_uac.returncode == 0:
+                        self._append_log("Firewall-regels toegepast via Administrator-UAC.")
+                        self.set_status("Firewall-regels toegevoegd via Administrator-prompt.")
+                    else:
+                        self._append_log("Administrator-UAC voor firewall geannuleerd of mislukt.")
+                        self.set_status("Firewall-regels niet gewijzigd (UAC geannuleerd).")
+                    if refresh_after:
+                        self._run_preflight_checks(user_initiated=True)
+
+                self._safe_ui(_after_uac)
+
+            self.set_status("Bevestig het Administrator-venster (UAC) om firewallregels toe te voegen...")
+            threading.Thread(target=_run_uac_wait, name="FirewallUACWait", daemon=True).start()
             return True
         except (OSError, subprocess.SubprocessError) as exc:
             messagebox.showerror("Firewall-fout", f"Kon firewall-regels niet instellen: {exc}")
@@ -1825,12 +1932,18 @@ class ToonRootGUI:
         return ips
 
     def _on_refresh_ips(self) -> None:
-        self._refresh_ips()
+        ips = self._refresh_ips()
         if self.router_mode_var.get() == "manual":
             self._refresh_manual_router_instructions()
-        self._run_preflight_checks()
+        self._run_preflight_checks(user_initiated=True)
+        if ips:
+            self.set_status(
+                f"IP-adressen ververst ({time.strftime('%H:%M:%S')}): actief={self.ip_var.get().strip()} ({len(ips)} gevonden)."
+            )
+        else:
+            self.set_status(f"IP-adressen ververst ({time.strftime('%H:%M:%S')}): geen netwerk-IP gevonden.")
 
-    def _run_preflight_checks(self) -> None:
+    def _run_preflight_checks(self, *, user_initiated: bool = False) -> None:
         ips = self._refresh_ips()
         selected_ip = self.ip_var.get().strip()
         upstream_dns = self.upstream_dns_var.get().strip()
@@ -1843,10 +1956,10 @@ class ToonRootGUI:
 
         # 1. Admin check
         if is_windows_admin():
-            self.btn_relaunch_admin.configure(state="disabled")
+            self.btn_relaunch_admin.configure(text="✓ Al Administrator", state="disabled")
             entries.append(("ok", "[OK] Windows Administrator-rechten actief (poort UDP/53 binden toegestaan).\n"))
         else:
-            self.btn_relaunch_admin.configure(state="normal")
+            self.btn_relaunch_admin.configure(text="Herstart als Administrator", state="normal")
             has_warn = True
             entries.append(
                 (
@@ -1961,7 +2074,7 @@ class ToonRootGUI:
                 entries.append(
                     (
                         "err",
-                        f"[FOUT] DNS-poort: {msg53}.{owner_hint} Gebruik 'Herstart als Administrator' of 'Poort 53 Diagnose' hieronder.\n",
+                        f"[FOUT] DNS-poort: {msg53}.{owner_hint} Gebruik 'Herstart als Administrator' of 'DNS & Poort Hulp' hieronder.\n",
                     )
                 )
 
@@ -2012,7 +2125,7 @@ class ToonRootGUI:
             entries.append(
                 (
                     "warn",
-                    f"[LET OP] Windows Firewall: {', '.join(fw_issues)}. Klik hieronder op 'Firewall-regels Toevoegen'.\n",
+                    f"[LET OP] Windows Firewall: {', '.join(fw_issues)}. Klik hieronder op 'Windows Firewall Openzetten'.\n",
                 )
             )
 
@@ -2024,16 +2137,35 @@ class ToonRootGUI:
             )
         )
 
+        checked_at = time.strftime("%H:%M:%S")
+        summary_header = (
+            ("err", f"Controle uitgevoerd om {checked_at} — er zijn nog fouten die eerst opgelost moeten worden.\n\n")
+            if has_error
+            else (
+                ("warn", f"Controle uitgevoerd om {checked_at} — bruikbaar, maar er zijn aandachtspunten (zie [LET OP]).\n\n")
+                if has_warn
+                else ("ok", f"Controle uitgevoerd om {checked_at} — alles staat goed! Je kunt verder naar Stap 2 of Stap 3.\n\n")
+            )
+        )
+
         self.checks_text.delete("1.0", "end")
+        self.checks_text.insert("end", summary_header[1], summary_header[0])
         for tag, line in entries:
             self.checks_text.insert("end", line, tag)
+        self.checks_text.see("1.0")
 
         if has_error:
             self._set_step_state("preflight", "error")
+            if user_initiated:
+                self.set_status(f"Controle ({checked_at}): fouten gevonden — bekijk rode regels in Stap 1.")
         elif has_warn:
             self._set_step_state("preflight", "active")
+            if user_initiated:
+                self.set_status(f"Controle ({checked_at}): geslaagd met aandachtspunten (oranje regels).")
         else:
             self._set_step_state("preflight", "done")
+            if user_initiated:
+                self.set_status(f"Controle ({checked_at}): alle preflight checks zijn groen!")
 
     def _sync_runtime_payload_live(self, *, announce: bool = True) -> None:
         raw = self.payload_editor.get("1.0", "end-1c")
@@ -3037,7 +3169,7 @@ class ToonRootGUI:
             messagebox.showerror(
                 "Poortconflict",
                 f"Niet alle benodigde poorten zijn vrij:\n- {msg53}\n- {msg31080}\n- {msgpl}\n\n"
-                "Tip: Gebruik op Tab 1 de knoppen 'Herstart als Administrator' of 'Poort 53 Diagnose'.",
+                "Tip: Gebruik op Tab 1 de knoppen 'Herstart als Administrator' of 'DNS & Poort Hulp'.",
             )
             return
 

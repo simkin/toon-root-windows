@@ -135,7 +135,7 @@ De applicatie leidt je via 4 tabbladen en een 6-stappenvoortgangsbalk door het p
   - Voor **al-geactiveerde Toons**: komt er wél DNS op `feed.hae.int` binnen maar blijft `:31080` stil? Blokkeer dan tijdelijk `TCP/443` (OpenVPN) en `TCP/8883` (MQTT) voor de Toon op je router tot `GetUpgrade` verstuurd is (en hef die blokkade weer op voor internettoegang van `update-rooted.sh`).
 - **Poort 53 (`UDP/53`) bezet of toegang geweigerd:**
   - Start de app via `start_toon_root.bat` of vanuit een Administrator-terminal.
-  - Controleer via **Poort 53 Diagnose** of Windows Internet Connection Sharing (`SharedAccess`), WSL2 / Hyper-V DNS of een andere lokale DNS-service actief is.
+  - Controleer via **DNS & Poort Hulp** of Windows Internet Connection Sharing (`SharedAccess`), WSL2 / Hyper-V DNS of een andere lokale DNS-service actief is.
 - **Payload-poort (`8081`) bezet:**
   - De tool kiest automatisch een vrije poort en verwerkt die direct in zowel de injectie als `__PAYLOAD_BASE_URL__` in het payload-script.
 - **Toon kan de laptop niet bereiken vanaf Wi-Fi:**

@@ -206,11 +206,14 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     gui.vlan_dns_var.set("192.168.99.10")
                     gui.ip_var.set("192.168.99.20")
                     with patch("toon_root.gui.get_local_ipv4_addresses", return_value=["192.168.99.20"]):
-                        gui._run_preflight_checks()
+                        gui._run_preflight_checks(user_initiated=True)
+                    self.assertIn("Controle (", gui.status_var.get())
+                    self.assertIn("Controle uitgevoerd om", gui.checks_text.get("1.0", "end-1c"))
                     self.assertEqual(str(gui.btn_sync_vlan_dns.cget("state")), "normal")
                     gui.created_network_id = None
 
                     # SelfTest DNS hit on 127.0.0.1 must not mark Toon DNS badge as done
+                    gui._set_status("Test status 2")
                     gui._selftest_busy = True
                     gui._on_dns_toon_ip("127.0.0.1")
                     root.update()
