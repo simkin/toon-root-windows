@@ -1,0 +1,2898 @@
+"""Stap-voor-stap begeleide Tkinter GUI voor de Toon v1 Root Assistent."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+from typing import Callable
+import webbrowser
+
+import requests
+
+from toon_root.dns_server import LocalDNSServer, parse_dns_query
+from toon_root.http_servers import ToonRootRuntime
+from toon_root.network_utils import (
+    find_free_port,
+    get_default_gateway_ipv4,
+    get_local_ipv4_addresses,
+    get_port_owners,
+    is_ip_in_subnet,
+    is_likely_virtual_ipv4,
+    is_port_free,
+    is_valid_ipv4,
+    is_windows_admin,
+    parse_port,
+    resolve_bind_ip,
+    resolve_dns_bind_ip,
+    suggest_static_ip_in_subnet,
+    validate_subnet_cidr,
+)
+from toon_root.profile_store import SiteProfile, SiteProfileStore
+from toon_root.unifi_client import (
+    CLOUD_API_BASE_URL,
+    UniFiClient,
+    extract_resource_id,
+    format_console_label,
+)
+
+MAX_LOG_LINES = 2000
+
+DEFAULT_TEST_PAYLOAD = "killall -9 qt-gui\n"
+SSH_CHECK_PAYLOAD = (
+    "#!/bin/sh\n"
+    "# Voorbeeld: controleer of dropbear draait en schrijf een markerbestand\n"
+    "ps | grep dropbear > /tmp/toon_root_check.txt\n"
+    "id >> /tmp/toon_root_check.txt\n"
+)
+
+
+def run_local_self_test(
+    laptop_ip: str,
+    dns_port: int,
+    sc_port: int,
+    payload_port: int,
+    dns_host: str = "127.0.0.1",
+    sc_host: str = "127.0.0.1",
+    payload_host: str = "127.0.0.1",
+) -> list[tuple[bool, str]]:
+    """Voer een non-destructieve lokale test uit tegen DNS, Service Center en Payload-server."""
+    results: list[tuple[bool, str]] = []
+
+    # 1. DNS test (feed.hae.int -> laptop_ip)
+    try:
+        tx_id = 0xBEEF
+        qname_bytes = b"\x04feed\x03hae\x03int\x00"
+        query_pkt = struct.pack("!HHHHHH", tx_id, 0x0100, 1, 0, 0, 0) + qname_bytes + struct.pack("!HH", 1, 1)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(2.0)
+            sock.sendto(query_pkt, (dns_host, dns_port))
+            resp, _ = sock.recvfrom(4096)
+        parsed = parse_dns_query(resp)
+        expected_ip_bytes = socket.inet_aton(laptop_ip)
+        if parsed.tx_id == tx_id and resp.endswith(expected_ip_bytes):
+            results.append((True, f"DNS {dns_host}:{dns_port} OK — feed.hae.int -> {laptop_ip}"))
+        else:
+            results.append((False, f"DNS {dns_host}:{dns_port} gaf onverwacht antwoord terug."))
+    except Exception as exc:
+        results.append((False, f"DNS {dns_host}:{dns_port} test mislukt: {exc}"))
+
+    headers = {"X-Toon-SelfTest": "1"}
+
+    # 2. Service Center token test
+    try:
+        r_tok = requests.get(
+            f"http://{sc_host}:{sc_port}/device-token-service/token",
+            headers=headers,
+            timeout=2.0,
+        )
+        data = r_tok.json()
+        if r_tok.status_code == 200 and "access_token" in data:
+            results.append((True, f"Service Center {sc_host}:{sc_port} token endpoint OK"))
+        else:
+            results.append((False, f"Service Center {sc_host}:{sc_port} token gaf HTTP {r_tok.status_code}"))
+    except Exception as exc:
+        results.append((False, f"Service Center {sc_host}:{sc_port} token test mislukt: {exc}"))
+
+    # 3. Service Center GetUpgrade XML test
+    try:
+        sample_xml = (
+            '<action class="request" commonname="selftest-toon" requestid="99">'
+            "<u:GetUpgrade/></action>"
+        )
+        r_upg = requests.post(
+            f"http://{sc_host}:{sc_port}/hcb_config",
+            data=sample_xml.encode("utf-8"),
+            headers=headers,
+            timeout=2.0,
+        )
+        if (
+            r_upg.status_code == 200
+            and "<DoUpgrade>true</DoUpgrade>" in r_upg.text
+            and f"http://{laptop_ip}:{payload_port}/payload.sh" in r_upg.text
+        ):
+            results.append((True, f"Service Center {sc_host}:{sc_port} GetUpgrade injectie OK"))
+        else:
+            results.append((False, f"Service Center {sc_host}:{sc_port} GetUpgrade gaf onverwachte response"))
+    except Exception as exc:
+        results.append((False, f"Service Center {sc_host}:{sc_port} GetUpgrade test mislukt: {exc}"))
+
+    # 4. Payload server test
+    try:
+        r_pl = requests.get(
+            f"http://{payload_host}:{payload_port}/payload.sh",
+            headers=headers,
+            timeout=2.0,
+        )
+        if r_pl.status_code == 200 and len(r_pl.text.strip()) > 0:
+            results.append((True, f"Payload-server {payload_host}:{payload_port} levert script ({len(r_pl.text)} tekens)"))
+        else:
+            results.append((False, f"Payload-server {payload_host}:{payload_port} gaf lege/foute response"))
+    except Exception as exc:
+        results.append((False, f"Payload-server {payload_host}:{payload_port} test mislukt: {exc}"))
+
+    return results
+
+
+class ToonRootGUI:
+    """Hoofdvenster met stapsgewijze begeleiding, gated UniFi-setup, preflight checks en cleanup."""
+
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("Toon v1 Root Assistent (Windows + UniFi Router / Cloud)")
+        self.root.geometry("1060x880")
+        self.root.minsize(920, 760)
+
+        self._is_closing = False
+        self._unifi_busy = False
+        self._unifi_verified = False
+        self._selftest_busy = False
+        self._loading_settings = False
+        self._last_local_url = "https://192.168.1.1"
+        self._saved_new_psk = "ToonRoot2026!"
+
+        self.dns_server: LocalDNSServer | None = None
+        self.toon_runtime: ToonRootRuntime | None = None
+        self.created_network_id: str | None = None
+        self.created_wifi_id: str | None = None
+        self.modified_wifi_snapshot: tuple[str, dict] | None = None
+        self._sites_cache: list[dict] = []
+        self._console_map: dict[str, str] = {}
+        self._existing_wifi_map: dict[str, dict] = {}
+        self._detected_gateway: str | None = get_default_gateway_ipv4()
+
+        self._step_badges: dict[str, tk.Label] = {}
+        self._live_checks: dict[str, tk.Label] = {}
+        self._step2b_widgets: list[tuple[tk.Widget, str]] = []
+        self._settings_path = os.path.join(os.path.expanduser("~"), ".toon_root_settings.json")
+        self.profile_store = SiteProfileStore()
+
+        self._build_ui()
+        self._load_settings()
+        self._init_profiles_ui()
+        self._apply_detected_gateway_default()
+        self._sync_vlan_dns_suggestion(force=False)
+        self._set_step2b_unlocked(False)
+        self._refresh_ips()
+        self._on_router_mode_changed()
+        self._run_preflight_checks()
+        self._refresh_cleanup_status()
+
+    def _safe_ui(self, fn: Callable[[], None]) -> None:
+        if self._is_closing:
+            return
+        if threading.current_thread() is threading.main_thread():
+            self._run_if_alive(fn)
+            return
+        try:
+            self.root.after(0, lambda: self._run_if_alive(fn))
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _run_if_alive(self, fn: Callable[[], None]) -> None:
+        if self._is_closing:
+            return
+        try:
+            if self.root.winfo_exists():
+                fn()
+        except tk.TclError:
+            pass
+
+    def _configure_theme(self) -> None:
+        """Configureer een hoog-contrast, modern ttk-thema met duidelijke focus- en statuskleuren."""
+        self.root.configure(bg="#e8edf3")
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        bg_win = "#e8edf3"
+        bg_card = "#ffffff"
+        fg_main = "#0f172a"
+        fg_muted = "#334155"
+        border_col = "#94a3b8"
+        accent = "#1d4ed8"
+        accent_hover = "#1e40af"
+        focus_col = "#2563eb"
+        danger = "#b91c1c"
+        danger_hover = "#991b1b"
+
+        style.configure(".", font=("Segoe UI", 9), background=bg_win, foreground=fg_main)
+        style.configure("TFrame", background=bg_win)
+        style.configure("Card.TFrame", background=bg_card)
+        style.configure("TLabel", background=bg_win, foreground=fg_main)
+        style.configure("Card.TLabel", background=bg_card, foreground=fg_main)
+        style.configure("Hint.TLabel", background=bg_card, foreground=fg_muted)
+
+        style.configure(
+            "TLabelframe",
+            background=bg_card,
+            bordercolor=border_col,
+            relief="solid",
+            borderwidth=1,
+        )
+        style.configure(
+            "TLabelframe.Label",
+            background=bg_card,
+            foreground=fg_main,
+            font=("Segoe UI", 10, "bold"),
+        )
+
+        # In LabelFrames moeten child-widgets de witte kaartachtergrond overnemen
+        style.configure("Card.TRadiobutton", background=bg_card, foreground=fg_main, font=("Segoe UI", 9, "bold"))
+        style.configure("Card.TCheckbutton", background=bg_card, foreground=fg_main)
+
+        style.configure(
+            "TNotebook",
+            background=bg_win,
+            borderwidth=0,
+            tabmargins=(2, 4, 2, 0),
+        )
+        style.configure(
+            "TNotebook.Tab",
+            background="#d5dfec",
+            foreground="#1e293b",
+            padding=(14, 7),
+            font=("Segoe UI", 9, "bold"),
+            borderwidth=1,
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", bg_card), ("active", "#e2e8f0")],
+            foreground=[("selected", accent), ("active", fg_main)],
+            padding=[("selected", (16, 9))],
+        )
+
+        style.configure(
+            "TEntry",
+            fieldbackground="#ffffff",
+            foreground=fg_main,
+            bordercolor=border_col,
+            lightcolor=focus_col,
+            darkcolor=border_col,
+            insertcolor=fg_main,
+            padding=(6, 4),
+        )
+        style.map(
+            "TEntry",
+            fieldbackground=[("disabled", "#e2e8f0")],
+            foreground=[("disabled", "#64748b")],
+            bordercolor=[("focus", focus_col), ("disabled", "#cbd5e1")],
+        )
+
+        style.configure(
+            "TCombobox",
+            fieldbackground="#ffffff",
+            background="#f1f5f9",
+            foreground=fg_main,
+            bordercolor=border_col,
+            lightcolor=focus_col,
+            arrowcolor=fg_main,
+            padding=(6, 4),
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("disabled", "#e2e8f0"), ("readonly", "#f8fafc")],
+            foreground=[("disabled", "#64748b"), ("readonly", fg_main)],
+            bordercolor=[("focus", focus_col), ("disabled", "#cbd5e1")],
+        )
+
+        style.configure(
+            "TButton",
+            background="#f1f5f9",
+            foreground=fg_main,
+            bordercolor=border_col,
+            focuscolor=focus_col,
+            font=("Segoe UI", 9, "bold"),
+            padding=(10, 5),
+        )
+        style.map(
+            "TButton",
+            background=[("disabled", "#e2e8f0"), ("pressed", "#cbd5e1"), ("active", "#e2e8f0")],
+            foreground=[("disabled", "#64748b")],
+            bordercolor=[("focus", focus_col), ("disabled", "#cbd5e1")],
+        )
+
+        style.configure(
+            "Primary.TButton",
+            background=accent,
+            foreground="#ffffff",
+            bordercolor="#1e3a8a",
+            focuscolor="#93c5fd",
+            font=("Segoe UI", 9, "bold"),
+            padding=(12, 6),
+        )
+        style.map(
+            "Primary.TButton",
+            background=[("disabled", "#cbd5e1"), ("pressed", "#1e3a8a"), ("active", accent_hover)],
+            foreground=[("disabled", "#64748b"), ("active", "#ffffff")],
+            bordercolor=[("focus", "#93c5fd"), ("disabled", "#cbd5e1")],
+        )
+
+        style.configure(
+            "Danger.TButton",
+            background=danger,
+            foreground="#ffffff",
+            bordercolor="#7f1d1d",
+            focuscolor="#fca5a5",
+            font=("Segoe UI", 9, "bold"),
+            padding=(12, 6),
+        )
+        style.map(
+            "Danger.TButton",
+            background=[("disabled", "#cbd5e1"), ("pressed", "#7f1d1d"), ("active", danger_hover)],
+            foreground=[("disabled", "#64748b"), ("active", "#ffffff")],
+            bordercolor=[("focus", "#fca5a5"), ("disabled", "#cbd5e1")],
+        )
+
+    def _build_ui(self) -> None:
+        self._configure_theme()
+
+        header = ttk.Frame(self.root, padding=(12, 10, 12, 6))
+        header.pack(fill="x")
+
+        steps_frame = ttk.LabelFrame(header, text="Stappenplan & Live Voortgang", padding=8)
+        steps_frame.pack(fill="x", pady=(0, 8))
+
+        step_defs = [
+            ("preflight", "1. Systeem & IP"),
+            ("unifi", "2. Router / Wi-Fi"),
+            ("servers", "3. Servers Actief"),
+            ("toon_contact", "4. Toon Contact"),
+            ("payload", "5. Payload"),
+            ("cleanup", "6. Opgeruimd"),
+        ]
+        for idx, (key, label) in enumerate(step_defs):
+            lbl = tk.Label(
+                steps_frame,
+                text=label,
+                bd=0,
+                highlightthickness=2,
+                highlightbackground="#cbd5e1",
+                padx=8,
+                pady=6,
+                font=("Segoe UI", 9, "bold"),
+                bg="#e2e8f0",
+                fg="#334155",
+            )
+            lbl.pack(side="left", expand=True, fill="x", padx=(0 if idx == 0 else 6, 0))
+            self._step_badges[key] = lbl
+
+        top_status = tk.Frame(
+            header,
+            bg="#0f172a",
+            padx=12,
+            pady=10,
+            highlightthickness=1,
+            highlightbackground="#334155",
+        )
+        top_status.pack(fill="x")
+
+        self.status_var = tk.StringVar(
+            value="Stap 1: Controleer de preflight checks en selecteer je Laptop IPv4-adres."
+        )
+        tk.Label(
+            top_status,
+            textvariable=self.status_var,
+            bg="#0f172a",
+            fg="#f8fafc",
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True, padx=12, pady=(4, 10))
+
+        self._build_tab_preflight()
+        self._build_tab_unifi()
+        self._build_tab_execution()
+        self._build_tab_logs()
+
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_tab_changed(self, _event: object = None) -> None:
+        try:
+            idx = self.notebook.index("current")
+        except tk.TclError:
+            return
+        tab2_focus = (
+            self.manual_instructions_text
+            if self.router_mode_var.get() == "manual"
+            else (self.key_entry if not self._unifi_verified else self.existing_wifi_combo)
+        )
+        focus_targets = {
+            0: self.ip_combo,
+            1: tab2_focus,
+            2: self.btn_start if not (self.dns_server and self.dns_server.is_running) else self.payload_editor,
+            3: self.log_box,
+        }
+        target = focus_targets.get(idx)
+        if target is not None:
+            try:
+                target.focus_set()
+            except tk.TclError:
+                pass
+
+    def _build_tab_preflight(self) -> None:
+        tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(tab, text="1. Preflight & Laptop-IP")
+
+        intro = (
+            "Doel: Controleer of deze Windows-laptop klaar is om DNS (:53), Service Center (:31080) en Payload (:8081) te draaien.\n"
+            "• Gebruik Stap 2 als je eerst automatisch een geïsoleerd test-VLAN + Wi-Fi op je UniFi-router of via UniFi Cloud wilt instellen."
+        )
+        ttk.Label(tab, text=intro, foreground="#1e293b", justify="left").pack(anchor="w", pady=(0, 8))
+
+        ip_frame = ttk.LabelFrame(tab, text="Netwerk- en Poortinstellingen", padding=10)
+        ip_frame.pack(fill="x", pady=(0, 8))
+
+        ttk.Label(ip_frame, text="Laptop IPv4 in test-VLAN:", style="Card.TLabel").grid(
+            row=0, column=0, sticky="w", padx=4, pady=4
+        )
+        self.ip_var = tk.StringVar()
+        self.ip_combo = ttk.Combobox(ip_frame, textvariable=self.ip_var, width=22)
+        self.ip_combo.grid(row=0, column=1, sticky="w", padx=4, pady=4)
+        ttk.Button(ip_frame, text="Ververs IP's", command=self._on_refresh_ips).grid(
+            row=0, column=2, sticky="w", padx=4, pady=4
+        )
+
+        ttk.Label(ip_frame, text="Upstream DNS:", style="Card.TLabel").grid(
+            row=0, column=3, sticky="w", padx=(16, 4), pady=4
+        )
+        self.upstream_dns_var = tk.StringVar(value="1.1.1.1")
+        ttk.Entry(ip_frame, textvariable=self.upstream_dns_var, width=15).grid(
+            row=0, column=4, sticky="w", padx=4, pady=4
+        )
+
+        ttk.Label(ip_frame, text="Payload-poort:", style="Card.TLabel").grid(
+            row=0, column=5, sticky="w", padx=(16, 4), pady=4
+        )
+        self.payload_port_var = tk.StringVar(value="8081")
+        ttk.Entry(ip_frame, textvariable=self.payload_port_var, width=8).grid(
+            row=0, column=6, sticky="w", padx=4, pady=4
+        )
+        self.auto_payload_port_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            ip_frame,
+            text="Kies automatisch vrije payload-poort indien bezet (wordt meegenomen in injectie)",
+            variable=self.auto_payload_port_var,
+            style="Card.TCheckbutton",
+        ).grid(row=1, column=0, columnspan=5, sticky="w", padx=4, pady=(2, 0))
+        ttk.Button(
+            ip_frame,
+            text="Kies Vrije Poort",
+            command=self._pick_free_payload_port,
+        ).grid(row=1, column=5, columnspan=2, sticky="e", padx=4, pady=(2, 0))
+
+        checks_box = ttk.LabelFrame(tab, text="Preflight Controles (Automatische Diagnose)", padding=10)
+        checks_box.pack(fill="both", expand=True)
+
+        self.checks_text = tk.Text(
+            checks_box,
+            height=13,
+            bg="#f8fafc",
+            fg="#0f172a",
+            font=("Consolas", 10),
+            wrap="word",
+            padx=8,
+            pady=6,
+            highlightthickness=1,
+            highlightbackground="#94a3b8",
+            highlightcolor="#2563eb",
+        )
+        self.checks_text.tag_configure("ok", foreground="#15803d", font=("Consolas", 10, "bold"))
+        self.checks_text.tag_configure("warn", foreground="#b45309", font=("Consolas", 10, "bold"))
+        self.checks_text.tag_configure("err", foreground="#b91c1c", font=("Consolas", 10, "bold"))
+        self.checks_text.tag_configure("info", foreground="#334155")
+        self._make_text_readonly_copyable(self.checks_text)
+        self.checks_text.pack(fill="both", expand=True)
+
+        fix_row = ttk.Frame(checks_box, style="Card.TFrame")
+        fix_row.pack(fill="x", pady=(8, 0))
+        self.btn_relaunch_admin = ttk.Button(
+            fix_row,
+            text="Herstart als Administrator",
+            command=self._relaunch_as_admin,
+        )
+        self.btn_relaunch_admin.pack(side="left")
+        ttk.Button(
+            fix_row,
+            text="Poort 53 Diagnose",
+            command=self._diagnose_port_53,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            fix_row,
+            text="Firewall-regels Toevoegen",
+            command=self._add_firewall_rules,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            fix_row,
+            text="Kopieer Checks",
+            command=self._copy_checks,
+        ).pack(side="right")
+
+        btn_row = ttk.Frame(checks_box, style="Card.TFrame")
+        btn_row.pack(fill="x", pady=(8, 0))
+        ttk.Button(btn_row, text="Draai Preflight Checks Opnieuw", command=self._run_preflight_checks).pack(
+            side="left"
+        )
+        ttk.Button(
+            btn_row,
+            text="Volgende: Stap 2 (Router / Wi-Fi) ->",
+            command=lambda: self.notebook.select(1),
+            style="Primary.TButton",
+        ).pack(side="right")
+
+    def _build_tab_unifi(self) -> None:
+        tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(tab, text="2. Router / Wi-Fi Setup")
+
+        self.router_mode_var = tk.StringVar(value="unifi")
+        self.profile_var = tk.StringVar(value="Standaard")
+        self.auto_save_key_var = tk.BooleanVar(value=True)
+        self.profile_key_status_var = tk.StringVar(value="Geen opgeslagen API-key voor dit profiel.")
+        self.conn_mode_var = tk.StringVar(value="local")
+        self.unifi_url_var = tk.StringVar(value="https://192.168.1.1")
+        self.unifi_console_var = tk.StringVar(value="[Lokale Console (direct)]")
+        self.unifi_key_var = tk.StringVar(value="")
+        self.unifi_site_var = tk.StringVar(value="")
+        self.vlan_id_var = tk.StringVar(value="99")
+        self.vlan_name_var = tk.StringVar(value="ToonRoot")
+        self.subnet_var = tk.StringVar(value="192.168.99.1/24")
+        self.vlan_dns_var = tk.StringVar(value="192.168.99.10")
+        self.ssid_var = tk.StringVar(value="Toon-Root-Lab")
+        self.psk_var = tk.StringVar(value="ToonRoot2026!")
+        self.psk_label_var = tk.StringVar(value="Wi-Fi Wachtwoord:")
+        self.wifi_band_var = tk.StringVar(value="2.4")
+        self.existing_wifi_var = tk.StringVar(value="[Nieuwe test-Wi-Fi aanmaken]")
+        self.unifi_ignore_ssl_var = tk.BooleanVar(value=True)
+        self.show_key_var = tk.BooleanVar(value=False)
+
+        router_type_box = ttk.LabelFrame(tab, text="Kies je router-type voor Stap 2", padding=8)
+        router_type_box.pack(fill="x", pady=(0, 8))
+        ttk.Radiobutton(
+            router_type_box,
+            text="UniFi Router / Cloud Connector (automatisch VLAN & Wi-Fi via API)",
+            variable=self.router_mode_var,
+            value="unifi",
+            command=self._on_router_mode_changed,
+            style="Card.TRadiobutton",
+        ).pack(side="left", padx=(4, 16))
+        ttk.Radiobutton(
+            router_type_box,
+            text="Andere router / Geen UniFi (handmatige router-instructies)",
+            variable=self.router_mode_var,
+            value="manual",
+            command=self._on_router_mode_changed,
+            style="Card.TRadiobutton",
+        ).pack(side="left")
+
+        nav_row = ttk.Frame(tab)
+        nav_row.pack(fill="x", side="bottom", pady=(6, 0))
+        ttk.Button(
+            nav_row,
+            text="<- Terug naar Stap 1 (Ververs IP's)",
+            command=lambda: (self._on_refresh_ips(), self.notebook.select(0)),
+        ).pack(side="left")
+        ttk.Button(
+            nav_row,
+            text="Volgende: Stap 3 (Payload & Start Servers) ->",
+            command=lambda: self.notebook.select(2),
+            style="Primary.TButton",
+        ).pack(side="right")
+
+        self.unifi_container = ttk.Frame(tab)
+        self.unifi_container.pack(fill="both", expand=True)
+
+        # Profielbeheer: vooraf voorbereiden, automatisch bewaren en verwijderen
+        prof_box = ttk.LabelFrame(
+            self.unifi_container,
+            text="Locatie / Site Profielen (voorbereiden voor onderweg & opgeslagen API-keys)",
+            padding=8,
+        )
+        prof_box.pack(fill="x", pady=(0, 8))
+
+        ttk.Label(prof_box, text="Profielnaam:", style="Card.TLabel").grid(
+            row=0, column=0, sticky="w", padx=4, pady=3
+        )
+        self.profile_combo = ttk.Combobox(prof_box, textvariable=self.profile_var, width=24)
+        self.profile_combo.grid(row=0, column=1, sticky="ew", padx=4, pady=3)
+        self.profile_combo.bind("<<ComboboxSelected>>", self._on_profile_selected)
+
+        prof_btns = ttk.Frame(prof_box, style="Card.TFrame")
+        prof_btns.grid(row=0, column=2, columnspan=2, sticky="e", padx=4, pady=3)
+        ttk.Button(prof_btns, text="Profiel / Key Opslaan", command=self._save_profile_manual).pack(
+            side="left"
+        )
+        ttk.Button(prof_btns, text="Verwijder API-key", command=self._delete_saved_api_key).pack(
+            side="left", padx=6
+        )
+        ttk.Button(prof_btns, text="Verwijder Profiel", command=self._delete_profile).pack(side="left")
+
+        ttk.Checkbutton(
+            prof_box,
+            text="API-key automatisch veilig opslaan na geslaagde verbinding (versleuteld via Windows DPAPI)",
+            variable=self.auto_save_key_var,
+            style="Card.TCheckbutton",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=4, pady=(2, 2))
+
+        ttk.Label(
+            prof_box,
+            textvariable=self.profile_key_status_var,
+            foreground="#1d4ed8",
+            background="#ffffff",
+            font=("Segoe UI", 9, "bold"),
+        ).grid(row=1, column=2, columnspan=2, sticky="e", padx=4, pady=(2, 2))
+
+        ttk.Label(
+            prof_box,
+            text="Vooraf voorbereiden: typ een nieuwe profielnaam (bijv. 'Klant X'), vul URL + lokale API-key in en klik 'Profiel / Key Opslaan'.",
+            style="Hint.TLabel",
+        ).grid(row=2, column=0, columnspan=4, sticky="w", padx=4, pady=(2, 0))
+
+        prof_box.columnconfigure(1, weight=1)
+
+        # Stap 2A: Verbindingstype, URL & API-key
+        step2a = ttk.LabelFrame(
+            self.unifi_container,
+            text="Stap 2A: Verbinden met UniFi Router (Lokaal) of UniFi Cloud Connector (api.ui.com)",
+            padding=8,
+        )
+        step2a.pack(fill="x", pady=(0, 8))
+
+        mode_frame = ttk.Frame(step2a, style="Card.TFrame")
+        mode_frame.grid(row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 4))
+        ttk.Label(mode_frame, text="Verbindingstype:", style="Card.TLabel").pack(side="left", padx=(0, 8))
+        ttk.Radiobutton(
+            mode_frame,
+            text="Lokaal op Console (LAN / VPN)",
+            variable=self.conn_mode_var,
+            value="local",
+            command=self._on_conn_mode_changed,
+            style="Card.TRadiobutton",
+        ).pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(
+            mode_frame,
+            text="UniFi Cloud Connector (api.ui.com — alle beheerde consoles/sites)",
+            variable=self.conn_mode_var,
+            value="cloud",
+            command=self._on_conn_mode_changed,
+            style="Card.TRadiobutton",
+        ).pack(side="left")
+
+        ttk.Label(step2a, text="Console / API URL:", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", padx=4, pady=4
+        )
+        url_frame = ttk.Frame(step2a, style="Card.TFrame")
+        url_frame.grid(row=1, column=1, sticky="ew", padx=4, pady=4)
+        self.url_entry = ttk.Entry(url_frame, textvariable=self.unifi_url_var, width=24)
+        self.url_entry.pack(side="left", fill="x", expand=True)
+        self.btn_detect_gw = ttk.Button(
+            url_frame, text="Detecteer Gateway", command=self._detect_gateway_to_url
+        )
+        self.btn_detect_gw.pack(side="left", padx=(4, 0))
+
+        ttk.Label(step2a, text="API Key (X-API-Key):", style="Card.TLabel").grid(
+            row=1, column=2, sticky="w", padx=(12, 4), pady=4
+        )
+        key_frame = ttk.Frame(step2a, style="Card.TFrame")
+        key_frame.grid(row=1, column=3, sticky="ew", padx=4, pady=4)
+        self.key_entry = ttk.Entry(key_frame, textvariable=self.unifi_key_var, width=24, show="*")
+        self.key_entry.pack(side="left", fill="x", expand=True)
+        ttk.Checkbutton(
+            key_frame,
+            text="Toon",
+            variable=self.show_key_var,
+            command=self._toggle_key_visibility,
+            style="Card.TCheckbutton",
+        ).pack(side="left", padx=(4, 0))
+
+        self.chk_ignore_ssl = ttk.Checkbutton(
+            step2a,
+            text="Self-signed TLS certificaat accepteren (standaard voor lokale UniFi-routers)",
+            variable=self.unifi_ignore_ssl_var,
+            style="Card.TCheckbutton",
+        )
+        self.chk_ignore_ssl.grid(row=2, column=0, columnspan=3, sticky="w", padx=4, pady=4)
+
+        self.btn_unifi_sites = ttk.Button(
+            step2a,
+            text="1. Verbind & Haal Consoles/Sites Op",
+            command=self._unifi_connect_and_verify,
+            style="Primary.TButton",
+        )
+        self.btn_unifi_sites.grid(row=2, column=3, sticky="e", padx=4, pady=4)
+
+        self.unifi_conn_label = tk.Label(
+            step2a,
+            text="Status: Nog niet verbonden — kies Lokaal of Cloud Connector en klik op stap 1.",
+            anchor="w",
+            bg="#ffffff",
+            fg="#334155",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.unifi_conn_label.grid(row=3, column=0, columnspan=4, sticky="w", padx=4, pady=(4, 0))
+
+        step2a.columnconfigure(1, weight=1)
+        step2a.columnconfigure(3, weight=1)
+
+        # Stap 2B: Pas ontgrendeld na succesvolle verbinding
+        step2b = ttk.LabelFrame(
+            self.unifi_container,
+            text="Stap 2B: Kies Console/Site, Bestaand of Nieuw Wi-Fi & Test-VLAN (ontgrendelt na verbinding)",
+            padding=6,
+        )
+        step2b.pack(fill="x", pady=(0, 6))
+
+        ttk.Label(step2b, text="Console / Router:", style="Card.TLabel").grid(
+            row=0, column=0, sticky="w", padx=4, pady=4
+        )
+        self.console_combo = ttk.Combobox(
+            step2b,
+            textvariable=self.unifi_console_var,
+            values=["[Lokale Console (direct)]"],
+            state="readonly",
+            width=30,
+        )
+        self.console_combo.grid(row=0, column=1, sticky="ew", padx=4, pady=4)
+        self.console_combo.bind("<<ComboboxSelected>>", self._on_console_selected)
+
+        ttk.Label(step2b, text="Site ID:", style="Card.TLabel").grid(
+            row=0, column=2, sticky="w", padx=(12, 4), pady=4
+        )
+        self.site_combo = ttk.Combobox(step2b, textvariable=self.unifi_site_var, width=26)
+        self.site_combo.grid(row=0, column=3, sticky="ew", padx=4, pady=4)
+        self.site_combo.bind("<<ComboboxSelected>>", self._on_site_selected)
+
+        ttk.Label(step2b, text="Wi-Fi Doel (Nieuw / Bestaand):", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", padx=4, pady=4
+        )
+        wifi_pick_frame = ttk.Frame(step2b, style="Card.TFrame")
+        wifi_pick_frame.grid(row=1, column=1, columnspan=3, sticky="ew", padx=4, pady=4)
+        self.existing_wifi_combo = ttk.Combobox(
+            wifi_pick_frame,
+            textvariable=self.existing_wifi_var,
+            values=["[Nieuwe test-Wi-Fi aanmaken]"],
+            state="readonly",
+            width=46,
+        )
+        self.existing_wifi_combo.pack(side="left", fill="x", expand=True)
+        self.existing_wifi_combo.bind("<<ComboboxSelected>>", self._on_existing_wifi_selected)
+        self.btn_refresh_wifis = ttk.Button(
+            wifi_pick_frame, text="Ververs Wi-Fi's", command=self._refresh_existing_wifis
+        )
+        self.btn_refresh_wifis.pack(side="left", padx=(6, 0))
+
+        ttk.Label(step2b, text="VLAN ID (1-4094):", style="Card.TLabel").grid(
+            row=2, column=0, sticky="w", padx=4, pady=4
+        )
+        ent_vlan = ttk.Entry(step2b, textvariable=self.vlan_id_var, width=26)
+        ent_vlan.grid(row=2, column=1, sticky="ew", padx=4, pady=4)
+
+        ttk.Label(step2b, text="Tijdelijke VLAN-naam:", style="Card.TLabel").grid(
+            row=2, column=2, sticky="w", padx=(12, 4), pady=4
+        )
+        ent_net = ttk.Entry(step2b, textvariable=self.vlan_name_var, width=26)
+        ent_net.grid(row=2, column=3, sticky="ew", padx=4, pady=4)
+
+        ttk.Label(step2b, text="Subnet (CIDR):", style="Card.TLabel").grid(
+            row=3, column=0, sticky="w", padx=4, pady=4
+        )
+        ent_sub = ttk.Entry(step2b, textvariable=self.subnet_var, width=26)
+        ent_sub.grid(row=3, column=1, sticky="ew", padx=4, pady=4)
+
+        ttk.Label(step2b, text="DHCP DNS-IP (laptop):", style="Card.TLabel").grid(
+            row=3, column=2, sticky="w", padx=(12, 4), pady=4
+        )
+        dns_frame = ttk.Frame(step2b, style="Card.TFrame")
+        dns_frame.grid(row=3, column=3, sticky="ew", padx=4, pady=4)
+        ent_dns = ttk.Entry(dns_frame, textvariable=self.vlan_dns_var, width=18)
+        ent_dns.pack(side="left", fill="x", expand=True)
+        btn_use_ip = ttk.Button(dns_frame, text="Huidig IP", command=self._use_current_ip_for_vlan_dns)
+        btn_use_ip.pack(side="left", padx=(4, 0))
+
+        ttk.Label(step2b, text="Wi-Fi SSID:", style="Card.TLabel").grid(
+            row=4, column=0, sticky="w", padx=4, pady=4
+        )
+        self.ssid_entry = ttk.Entry(step2b, textvariable=self.ssid_var, width=26)
+        self.ssid_entry.grid(row=4, column=1, sticky="ew", padx=4, pady=4)
+
+        ttk.Label(step2b, text="Wi-Fi Frequentie:", style="Card.TLabel").grid(
+            row=4, column=2, sticky="w", padx=(12, 4), pady=4
+        )
+        self.band_combo = ttk.Combobox(
+            step2b,
+            textvariable=self.wifi_band_var,
+            values=["2.4", "2.4+5"],
+            state="readonly",
+            width=24,
+        )
+        self.band_combo.grid(row=4, column=3, sticky="ew", padx=4, pady=4)
+
+        ttk.Label(step2b, textvariable=self.psk_label_var, style="Card.TLabel").grid(
+            row=5, column=0, sticky="w", padx=4, pady=4
+        )
+        self.psk_entry = ttk.Entry(step2b, textvariable=self.psk_var, width=26)
+        self.psk_entry.grid(row=5, column=1, sticky="ew", padx=4, pady=4)
+
+        step2b.columnconfigure(1, weight=1)
+        step2b.columnconfigure(3, weight=1)
+
+        u_btns = ttk.Frame(step2b, style="Card.TFrame")
+        u_btns.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(10, 2))
+
+        self.btn_unifi_provision = ttk.Button(
+            u_btns,
+            text="2. Maak Test-VLAN + Nieuwe Wi-Fi Aan",
+            command=self._unifi_provision,
+            style="Primary.TButton",
+        )
+        self.btn_unifi_provision.pack(side="left")
+
+        self.btn_unifi_cleanup = ttk.Button(
+            u_btns,
+            text="Opruimen: Verwijder Test VLAN/Wi-Fi",
+            command=self._unifi_cleanup,
+            style="Danger.TButton",
+        )
+        self.btn_unifi_cleanup.pack(side="right")
+
+        self._step2b_widgets = [
+            (self.console_combo, "readonly"),
+            (self.site_combo, "normal"),
+            (self.existing_wifi_combo, "readonly"),
+            (self.btn_refresh_wifis, "normal"),
+            (ent_vlan, "normal"),
+            (ent_net, "normal"),
+            (ent_sub, "normal"),
+            (ent_dns, "normal"),
+            (btn_use_ip, "normal"),
+            (self.ssid_entry, "normal"),
+            (self.band_combo, "readonly"),
+            (self.psk_entry, "normal"),
+            (self.btn_unifi_provision, "normal"),
+            (self.btn_unifi_cleanup, "normal"),
+        ]
+
+        self.unifi_feedback_var = tk.StringVar(
+            value="Tip: Stap 2B staat op slot tot Stap 2A geslaagd is. DHCP deelt op het test-VLAN .20-.250 uit zodat .10 vrij blijft voor een vast laptop-IP."
+        )
+        ttk.Label(
+            self.unifi_container,
+            textvariable=self.unifi_feedback_var,
+            foreground="#1e3a8a",
+            font=("Segoe UI", 9, "bold"),
+            wraplength=960,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 6))
+
+        # Alternatieve pagina voor routers zonder UniFi API (handmatige instructies)
+        self.manual_router_container = ttk.Frame(tab)
+        manual_box = ttk.LabelFrame(
+            self.manual_router_container,
+            text="Handmatige Router-instructies (geen UniFi-router)",
+            padding=10,
+        )
+        manual_box.pack(fill="both", expand=True)
+
+        m_btns = ttk.Frame(manual_box, style="Card.TFrame")
+        m_btns.pack(fill="x", pady=(0, 8))
+        ttk.Button(
+            m_btns,
+            text="Ververs IP uit Stap 1",
+            command=self._refresh_manual_router_instructions,
+        ).pack(side="left")
+        ttk.Button(
+            m_btns,
+            text="Kopieer Instructies",
+            command=self._copy_manual_instructions,
+        ).pack(side="left", padx=6)
+        self.btn_open_router = ttk.Button(
+            m_btns,
+            text="Open Router in Browser",
+            command=self._open_gateway_in_browser,
+        )
+        self.btn_open_router.pack(side="left")
+        ttk.Button(
+            m_btns,
+            text="Router is ingesteld -> Ga naar Stap 3",
+            command=self._mark_manual_router_ready,
+            style="Primary.TButton",
+        ).pack(side="right")
+
+        self.manual_instructions_text = scrolledtext.ScrolledText(
+            manual_box,
+            height=18,
+            bg="#f8fafc",
+            fg="#0f172a",
+            font=("Segoe UI", 10),
+            wrap="word",
+            padx=10,
+            pady=8,
+            highlightthickness=1,
+            highlightbackground="#94a3b8",
+            highlightcolor="#2563eb",
+        )
+        self.manual_instructions_text.tag_configure("heading", font=("Segoe UI", 10, "bold"), foreground="#1d4ed8")
+        self.manual_instructions_text.tag_configure("warn", font=("Segoe UI", 10, "bold"), foreground="#92400e")
+        self.manual_instructions_text.tag_configure("code", font=("Consolas", 10, "bold"), foreground="#0f172a")
+        self._make_text_readonly_copyable(self.manual_instructions_text)
+        self.manual_instructions_text.pack(fill="both", expand=True)
+
+        # Re-lock Stap 2B als URL of API-key wordt aangepast na verificatie
+        self.unifi_url_var.trace_add("write", self._on_unifi_credentials_changed)
+        self.unifi_key_var.trace_add("write", self._on_unifi_credentials_changed)
+        self.subnet_var.trace_add("write", lambda *_: self._sync_vlan_dns_suggestion(force=False))
+        self.profile_var.trace_add("write", lambda *_: self._update_profile_key_status())
+
+    def _build_tab_execution(self) -> None:
+        tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(tab, text="3. Payload & Uitvoering")
+
+        ctrl_box = ttk.LabelFrame(
+            tab,
+            text="Stap 3A: Lokale Servers Starten & Controleren (DNS :53, Service Center :31080, Payload)",
+            padding=10,
+        )
+        ctrl_box.pack(fill="x", pady=(0, 8))
+
+        self.btn_start = ttk.Button(
+            ctrl_box,
+            text="Start DNS + 31080/Payload",
+            command=self.start_services,
+            style="Primary.TButton",
+        )
+        self.btn_start.pack(side="left")
+
+        self.btn_selftest = ttk.Button(
+            ctrl_box,
+            text="Zelftest Servers",
+            command=self._run_selftest,
+            state="disabled",
+        )
+        self.btn_selftest.pack(side="left", padx=(8, 0))
+
+        self.btn_stop = ttk.Button(
+            ctrl_box,
+            text="Stop Alles",
+            command=self.stop_services,
+            state="disabled",
+            style="Danger.TButton",
+        )
+        self.btn_stop.pack(side="right")
+
+        live_box = ttk.LabelFrame(tab, text="Stap 3B: Live Toon Voortgang (automatisch bijgewerkt)", padding=10)
+        live_box.pack(fill="x", pady=(0, 8))
+
+        live_items = [
+            ("dns", "[ ] 1. DNS-verzoek feed.hae.int ontvangen (wacht op Toon...)"),
+            ("service_center", "[ ] 2. Service Center contact (:31080 token / Boxtalk)"),
+            ("upgrade", "[ ] 3. GetUpgrade injectie verstuurd naar Toon"),
+            ("payload", "[ ] 4. Payload opgehaald door Toon"),
+        ]
+        for key, text in live_items:
+            lbl = tk.Label(
+                live_box,
+                text=text,
+                anchor="w",
+                bg="#ffffff",
+                fg="#334155",
+                font=("Segoe UI", 10),
+                pady=2,
+            )
+            lbl.pack(fill="x", pady=1)
+            self._live_checks[key] = lbl
+
+        payload_box = ttk.LabelFrame(
+            tab,
+            text="Payload Commando / Script (wordt als root op de Toon uitgevoerd bij GetUpgrade)",
+            padding=10,
+        )
+        payload_box.pack(fill="both", expand=True)
+
+        p_btns = ttk.Frame(payload_box, style="Card.TFrame")
+        p_btns.pack(fill="x", pady=(0, 6))
+        ttk.Button(p_btns, text="Laad Payload-bestand...", command=self._load_payload_file).pack(side="left")
+        ttk.Button(p_btns, text="Test-payload (kill qt-gui)", command=self._set_test_payload).pack(
+            side="left", padx=6
+        )
+        ttk.Button(p_btns, text="Diagnose-payload (ps/id check)", command=self._set_diag_payload).pack(
+            side="left"
+        )
+
+        ttk.Label(
+            payload_box,
+            text="Let op: test bij twijfel eerst met 'killall -9 qt-gui' (visueel bewijs op Toon-scherm zonder blijvende wijziging).",
+            foreground="#92400e",
+            background="#ffffff",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+
+        self.payload_editor = scrolledtext.ScrolledText(
+            payload_box,
+            height=6,
+            bg="#ffffff",
+            fg="#0f172a",
+            font=("Consolas", 10),
+            highlightthickness=1,
+            highlightbackground="#94a3b8",
+            highlightcolor="#2563eb",
+        )
+        self.payload_editor.pack(fill="both", expand=True)
+        self.payload_editor.insert("1.0", DEFAULT_TEST_PAYLOAD)
+
+        # Stap 5/6: Afronden & Opruimen
+        cleanup_box = ttk.LabelFrame(tab, text="Afronden & Opruimen (laatste stap na rooten)", padding=10)
+        cleanup_box.pack(fill="x", pady=(8, 0))
+
+        self.cleanup_status_var = tk.StringVar(value="Geen actief test-VLAN/Wi-Fi aangemaakt in deze sessie.")
+        ttk.Label(cleanup_box, textvariable=self.cleanup_status_var, style="Card.TLabel").pack(
+            side="left", fill="x", expand=True
+        )
+        self.btn_finish_cleanup = ttk.Button(
+            cleanup_box,
+            text="Stop Servers & Ruim Test-VLAN/Wi-Fi Op",
+            command=self._finish_and_cleanup,
+            style="Danger.TButton",
+        )
+        self.btn_finish_cleanup.pack(side="right", padx=(8, 0))
+
+        footer = ttk.Frame(tab)
+        footer.pack(fill="x", pady=(8, 0))
+        ttk.Label(
+            footer,
+            text="Tip: Klik na 'Start DNS + 31080/Payload' op 'Zelftest Servers' om te verifiëren dat alles lokaal reageert.",
+            foreground="#334155",
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Button(footer, text="Bekijk Live Logs ->", command=lambda: self.notebook.select(3)).pack(
+            side="right"
+        )
+
+    def _build_tab_logs(self) -> None:
+        tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(tab, text="4. Live Logs")
+
+        toolbar = ttk.Frame(tab)
+        toolbar.pack(fill="x", pady=(0, 8))
+        ttk.Button(toolbar, text="Kopieer Logs", command=self._copy_logs).pack(side="left")
+        ttk.Button(toolbar, text="Sla Logs Op...", command=self._save_logs).pack(side="left", padx=6)
+        ttk.Button(toolbar, text="Wis Logs", command=self._clear_logs).pack(side="left")
+
+        self.log_box = scrolledtext.ScrolledText(
+            tab,
+            height=18,
+            bg="#0f172a",
+            fg="#e2e8f0",
+            insertbackground="#ffffff",
+            font=("Consolas", 10),
+            highlightthickness=1,
+            highlightbackground="#334155",
+            highlightcolor="#2563eb",
+        )
+        self._make_text_readonly_copyable(self.log_box)
+        self.log_box.pack(fill="both", expand=True)
+
+    def _sync_mode_widgets(self) -> None:
+        is_cloud = self.conn_mode_var.get() == "cloud"
+        self.url_entry.configure(state="disabled" if is_cloud else "normal")
+        self.btn_detect_gw.configure(state="disabled" if is_cloud else "normal")
+        self.chk_ignore_ssl.configure(state="disabled" if is_cloud else "normal")
+
+    def _on_conn_mode_changed(self) -> None:
+        is_cloud = self.conn_mode_var.get() == "cloud"
+        self._loading_settings = True
+        try:
+            if is_cloud:
+                cur = self.unifi_url_var.get().strip()
+                if cur and cur != CLOUD_API_BASE_URL:
+                    self._last_local_url = cur
+                self.unifi_url_var.set(CLOUD_API_BASE_URL)
+            else:
+                self.unifi_url_var.set(self._last_local_url or "https://192.168.1.1")
+                self._console_map = {}
+                self.console_combo["values"] = ["[Lokale Console (direct)]"]
+                self.unifi_console_var.set("[Lokale Console (direct)]")
+        finally:
+            self._loading_settings = False
+        self._sync_mode_widgets()
+        self._on_unifi_credentials_changed()
+
+    def _set_step2b_unlocked(self, unlocked: bool) -> None:
+        self._unifi_verified = unlocked
+        for widget, active_state in self._step2b_widgets:
+            widget.configure(state=active_state if unlocked else "disabled")
+        if unlocked:
+            is_cloud = self.conn_mode_var.get() == "cloud"
+            self.console_combo.configure(state="readonly" if is_cloud else "disabled")
+            self._sync_wifi_mode_fields()
+
+    def _sync_wifi_mode_fields(self) -> None:
+        if not self._unifi_verified:
+            return
+        choice = self.existing_wifi_var.get().strip()
+        wifi_obj = self._existing_wifi_map.get(choice)
+        if wifi_obj is None:
+            self.ssid_entry.configure(state="normal")
+            self.band_combo.configure(state="readonly")
+            self.psk_label_var.set("Wi-Fi Wachtwoord:")
+            self.btn_unifi_provision.configure(text="2. Maak Test-VLAN + Nieuwe Wi-Fi Aan")
+        else:
+            # Bij een bestaand Wi-Fi blijven SSID en frequentie vergrendeld en is het wachtwoord optioneel.
+            self.ssid_entry.configure(state="disabled")
+            self.band_combo.configure(state="disabled")
+            self.psk_label_var.set("Wi-Fi Wachtwoord (optioneel):")
+            self.btn_unifi_provision.configure(text="2. Koppel Bestaand Wi-Fi aan Test-VLAN")
+
+    def _on_unifi_credentials_changed(self, *_args: object) -> None:
+        if self._loading_settings:
+            return
+        if self._unifi_verified:
+            self._set_step2b_unlocked(False)
+            self.unifi_conn_label.configure(
+                text="Status: URL of API-key gewijzigd — klik opnieuw op '1. Verbind & Haal Consoles/Sites Op'.",
+                fg="#9a6700",
+            )
+            self._set_step_state("unifi", "pending")
+
+    def _apply_detected_gateway_default(self) -> None:
+        if (
+            self._detected_gateway
+            and not self.profile_store.profiles
+            and self.unifi_url_var.get().strip() == "https://192.168.1.1"
+        ):
+            self._loading_settings = True
+            try:
+                self.unifi_url_var.set(f"https://{self._detected_gateway}")
+            finally:
+                self._loading_settings = False
+
+    def _detect_gateway_to_url(self) -> None:
+        gw = get_default_gateway_ipv4()
+        self._detected_gateway = gw
+        if gw:
+            self.unifi_url_var.set(f"https://{gw}")
+            self._append_log(f"Standaardgateway (router) gedetecteerd: {gw}")
+            self.set_status(f"Router-gateway gedetecteerd: https://{gw}")
+        else:
+            messagebox.showinfo(
+                "Gateway niet gedetecteerd",
+                "Kon geen standaardgateway detecteren. Vul handmatig het IP van je UniFi-router in (bijv. https://192.168.1.1).",
+            )
+
+    def _sync_vlan_dns_suggestion(self, force: bool = False) -> None:
+        if self._loading_settings and not force:
+            return
+        cidr = self.subnet_var.get().strip()
+        suggested = suggest_static_ip_in_subnet(cidr, host_offset=10)
+        if not suggested:
+            return
+        current = self.vlan_dns_var.get().strip()
+        if force or not current or not is_ip_in_subnet(current, cidr):
+            self.vlan_dns_var.set(suggested)
+
+    def _use_current_ip_for_vlan_dns(self) -> None:
+        ip = self.ip_var.get().strip()
+        if not is_valid_ipv4(ip):
+            messagebox.showerror("Geen geldig IP", "Selecteer eerst een geldig Laptop IPv4-adres op Tab 1.")
+            return
+        self.vlan_dns_var.set(ip)
+
+    def _refresh_cleanup_status(self) -> None:
+        if self.router_mode_var.get() == "manual" and not (
+            self.created_network_id or self.created_wifi_id or self.modified_wifi_snapshot
+        ):
+            self.cleanup_status_var.set(
+                "Handmatige router-modus: vergeet na het rooten niet je tijdelijke Wi-Fi / DHCP DNS op je eigen router terug te zetten."
+            )
+            return
+        if self.modified_wifi_snapshot is not None:
+            _, snap = self.modified_wifi_snapshot
+            orig_name = str(snap.get("name") or self.ssid_var.get().strip())
+            self.cleanup_status_var.set(
+                f"Actief op UniFi: VLAN '{self.vlan_name_var.get().strip()}' + aangepaste Wi-Fi '{orig_name}' (wordt teruggezet bij opruimen)."
+            )
+        elif self.created_network_id or self.created_wifi_id:
+            self.cleanup_status_var.set(
+                f"Actief op UniFi: VLAN '{self.vlan_name_var.get().strip()}' / Wi-Fi '{self.ssid_var.get().strip()}' — ruim op na het rooten."
+            )
+        else:
+            self.cleanup_status_var.set("Geen actief test-VLAN/Wi-Fi aangemaakt in deze sessie.")
+
+    def _on_router_mode_changed(self) -> None:
+        is_manual = self.router_mode_var.get() == "manual"
+        if is_manual:
+            self.unifi_container.pack_forget()
+            self.manual_router_container.pack(fill="both", expand=True)
+            self._refresh_manual_router_instructions()
+            self._set_step_state("unifi", "active")
+            self.set_status("Handmatige router-instructies actief op Stap 2.")
+        else:
+            self.manual_router_container.pack_forget()
+            self.unifi_container.pack(fill="both", expand=True)
+            self._set_step_state("unifi", "done" if (self.created_network_id or self.created_wifi_id or self.modified_wifi_snapshot) else "pending")
+        self._refresh_cleanup_status()
+        self._run_preflight_checks()
+
+    def _make_text_readonly_copyable(self, widget: tk.Text) -> None:
+        """Maak een Text-widget alleen-lezen maar volledig selecteer- en kopieerbaar (Ctrl+C / rechtsklik)."""
+        allowed_keysyms = {"Left", "Right", "Up", "Down", "Home", "End", "Prior", "Next", "Shift_L", "Shift_R", "Control_L", "Control_R"}
+
+        def _on_key(event: tk.Event) -> str | None:
+            ctrl_pressed = bool(event.state & 0x4)
+            if ctrl_pressed and event.keysym.lower() in ("c", "a"):
+                if event.keysym.lower() == "a":
+                    widget.tag_add("sel", "1.0", "end-1c")
+                    return "break"
+                return None
+            if event.keysym in allowed_keysyms:
+                return None
+            return "break"
+
+        menu = tk.Menu(widget, tearoff=0)
+        menu.add_command(label="Kopiëren", command=lambda: widget.event_generate("<<Copy>>"))
+        menu.add_command(label="Alles selecteren", command=lambda: widget.tag_add("sel", "1.0", "end-1c"))
+
+        def _show_menu(event: tk.Event) -> None:
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+
+        widget.bind("<Key>", _on_key)
+        widget.bind("<Button-3>", _show_menu)
+
+    def _copy_checks(self) -> None:
+        content = self.checks_text.get("1.0", "end-1c")
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+        self.set_status("Preflight checks gekopieerd naar klembord.")
+
+    def _pick_free_payload_port(self) -> None:
+        selected_ip = self.ip_var.get().strip()
+        try:
+            start_port = parse_port(self.payload_port_var.get(), 1024, 65535)
+        except ValueError:
+            start_port = 8081
+        found = find_free_port(start_port, "tcp", preferred_ip=selected_ip)
+        if found is None:
+            messagebox.showerror("Geen vrije poort", "Geen vrije TCP-poort gevonden in het bereik.")
+            return
+        new_port, bind_ip = found
+        self.payload_port_var.set(str(new_port))
+        self.set_status(f"Vrije payload-poort gekozen: TCP/{new_port} ({bind_ip})")
+        self._run_preflight_checks()
+
+    def _relaunch_as_admin(self) -> None:
+        if os.name != "nt":
+            messagebox.showinfo("Alleen Windows", "Administrator-herstart is alleen van toepassing op Windows.")
+            return
+        if is_windows_admin():
+            messagebox.showinfo("Al Administrator", "Deze applicatie draait al met Administrator-rechten.")
+            return
+        script_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "toon_root_windows.py"))
+        try:
+            subprocess.Popen(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    f"Start-Process -FilePath '{sys.executable}' -ArgumentList '-B', '{script_path}' -Verb RunAs",
+                ],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as exc:
+            messagebox.showerror("Herstart mislukt", f"Kon niet als Administrator herstarten: {exc}")
+            return
+        self._finalize_close()
+
+    def _diagnose_port_53(self) -> None:
+        owners = get_port_owners(53, "udp")
+        selected_ip = self.ip_var.get().strip()
+        ok53, bind_host, msg53 = resolve_dns_bind_ip(selected_ip)
+        lines = [
+            f"Admin-rechten: {'JA' if is_windows_admin() else 'NEE'}",
+            f"DNS-bind test: {'OK (' + bind_host + ')' if ok53 else 'GEBLOKKEERD'} — {msg53}",
+            "",
+            "Gevonden processen op UDP/53:" if owners else "Geen proces-eigenaar zichtbaar via netstat (start als Admin om systeemprocessen/services te zien).",
+        ]
+        lines.extend(f"  • {o}" for o in owners)
+        lines.extend(
+            [
+                "",
+                "Veelvoorkomende oorzaken op Windows 10/11:",
+                "1. Geen Administrator-rechten -> klik op 'Herstart als Administrator'.",
+                "2. Internet Connection Sharing (service 'SharedAccess') / WSL2 / Hyper-V -> houdt 0.0.0.0:53 of vSwitch:53 bezet.",
+                "3. Lokale DNS-tool (AdGuard, Pi-hole, NextDNS, Tailscale MagicDNS, Docker, Acrylic) -> tijdelijk pauzeren.",
+                "",
+                "Handige PowerShell-commando's (als Administrator):",
+                "  Get-NetUDPEndpoint -LocalPort 53 | Select-Object LocalAddress, OwningProcess",
+                "  Stop-Service SharedAccess  # (alleen als Internet Connection Sharing actief is)",
+            ]
+        )
+        report = "\n".join(lines)
+        self._append_log("Poort 53 diagnose:\n" + report)
+        messagebox.showinfo("Poort 53 Diagnose", report)
+
+    def _add_firewall_rules(self) -> None:
+        if os.name != "nt":
+            messagebox.showinfo("Alleen Windows", "Windows Firewall-regels zijn alleen van toepassing op Windows.")
+            return
+        try:
+            pl_port = parse_port(self.payload_port_var.get(), 1024, 65535)
+        except ValueError:
+            pl_port = 8081
+
+        if not messagebox.askyesno(
+            "Windows Firewall-regels toevoegen",
+            f"Inkomende Windows Defender Firewall-regels toevoegen voor:\n"
+            f"• ToonRoot-DNS (UDP poort 53)\n"
+            f"• ToonRoot-ServiceCenter (TCP poort 31080)\n"
+            f"• ToonRoot-Payload (TCP poort {pl_port})\n\n"
+            "Doorgaan?",
+        ):
+            return
+
+        netsh_cmds = (
+            "netsh advfirewall firewall delete rule name=\"ToonRoot-DNS\" > $null 2>&1; "
+            "netsh advfirewall firewall add rule name=\"ToonRoot-DNS\" dir=in action=allow protocol=UDP localport=53; "
+            "netsh advfirewall firewall delete rule name=\"ToonRoot-ServiceCenter\" > $null 2>&1; "
+            "netsh advfirewall firewall add rule name=\"ToonRoot-ServiceCenter\" dir=in action=allow protocol=TCP localport=31080; "
+            "netsh advfirewall firewall delete rule name=\"ToonRoot-Payload\" > $null 2>&1; "
+            f"netsh advfirewall firewall add rule name=\"ToonRoot-Payload\" dir=in action=allow protocol=TCP localport={pl_port}"
+        )
+        try:
+            if is_windows_admin():
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", netsh_cmds],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    self._append_log(f"Windows Firewall-regels toegevoegd (UDP/53, TCP/31080, TCP/{pl_port}).")
+                    self.set_status("Windows Firewall-regels toegevoegd.")
+                    messagebox.showinfo("Firewall OK", "De 3 inkomende firewall-regels zijn toegevoegd.")
+                else:
+                    messagebox.showerror("Firewall-fout", proc.stderr or proc.stdout or "Onbekende fout")
+            else:
+                subprocess.Popen(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        f"Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command','{netsh_cmds.replace(chr(39), chr(39)*2)}'",
+                    ],
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self._append_log("Firewall-regels aangevraagd via Administrator-UAC.")
+                self.set_status("Firewall-regels toegevoegd via Administrator-prompt.")
+        except (OSError, subprocess.SubprocessError) as exc:
+            messagebox.showerror("Firewall-fout", f"Kon firewall-regels niet instellen: {exc}")
+
+    def _refresh_manual_router_instructions(self) -> None:
+        laptop_ip = self.ip_var.get().strip() or "<LAPTOP_IP_UIT_STAP_1>"
+        gw_ip = self._detected_gateway or "192.168.1.1"
+        try:
+            pl_port = parse_port(self.payload_port_var.get(), 1024, 65535)
+        except ValueError:
+            pl_port = 8081
+
+        self.btn_open_router.configure(state="normal" if self._detected_gateway else "disabled")
+
+        sections: list[tuple[str, str]] = [
+            (
+                "heading",
+                "Advies: maak bij voorkeur een TIJDELIJK nieuw Wi-Fi-netwerk aan op je router\n",
+            ),
+            (
+                "normal",
+                "Zo voorkom je dat andere apparaten in huis last hebben van de aangepaste DNS-instelling, "
+                "en kun je dat test-Wi-Fi na het rooten in één keer weer verwijderen.\n\n",
+            ),
+            ("heading", "1. Wi-Fi vereisten voor Toon v1\n"),
+            (
+                "normal",
+                "• Frequentie: verplicht 2.4 GHz (Toon v1 ondersteunt géén 5 GHz). Zet eventuele 'Band Steering' op deze SSID uit.\n"
+                "• Beveiliging: WPA2-Personal (PSK / AES). Gebruik geen WPA3-only.\n"
+                "• Voorbeeldnaam: ",
+            ),
+            ("code", "Toon-Root-Lab"),
+            ("normal", " (met tijdelijk wachtwoord van min. 8 tekens).\n\n"),
+            ("heading", "2. DHCP DNS-server naar deze laptop laten wijzen (cruciaal)\n"),
+            ("normal", "• Stel in je router bij DHCP-instellingen de Primaire DNS-server in op het IP van deze laptop:\n  "),
+            ("code", f"Primaire DNS: {laptop_ip}\n"),
+            (
+                "warn",
+                "• Belangrijk: laat een eventuele Secundaire DNS-server LEEG (of zet daar ook "
+                f"{laptop_ip} neer), anders valt Toon terug op de router/internet-DNS en werkt de root niet!\n\n",
+            ),
+            ("normal", "• Kan jouw router geen aparte DNS per gast-Wi-Fi instellen? Pas dan tijdelijk de DHCP DNS op je hoofd-LAN aan naar "),
+            ("code", f"{laptop_ip}"),
+            ("normal", " (en zet die na afloop weer terug).\n\n"),
+            ("heading", "3. Client-isolatie & bereikbaarheid (Firewall / Gastnetwerk)\n"),
+            (
+                "warn",
+                "• Let op bij 'Gastnetwerk': veel routers schakelen op een gastnetwerk 'Client/AP-isolatie' in "
+                "waardoor apparaten elkaar niet mogen zien. Schakel client-isolatie UIT (of gebruik een normaal/apart Wi-Fi-profiel zonder isolatie).\n",
+            ),
+            ("normal", "• Zorg dat zowel deze laptop als de Toon met hetzelfde Wi-Fi / subnet verbonden zijn en de Toon deze poorten op "),
+            ("code", f"{laptop_ip}"),
+            ("normal", " mag bereiken:\n  "),
+            ("code", f"UDP/53 (DNS)  |  TCP/31080 (Service Center)  |  TCP/{pl_port} (Payload)\n\n"),
+            ("heading", "4. Afronden & Opruimen na het rooten\n"),
+            (
+                "normal",
+                "• Verwijder het tijdelijke test-Wi-Fi weer (of zet je gewone DHCP DNS-server weer terug op automatisch / "
+                f"{gw_ip}).\n",
+            ),
+        ]
+
+        self.manual_instructions_text.delete("1.0", "end")
+        for tag, txt in sections:
+            if tag == "normal":
+                self.manual_instructions_text.insert("end", txt)
+            else:
+                self.manual_instructions_text.insert("end", txt, tag)
+
+    def _copy_manual_instructions(self) -> None:
+        txt = self.manual_instructions_text.get("1.0", "end-1c")
+        self.root.clipboard_clear()
+        self.root.clipboard_append(txt)
+        self.set_status("Router-instructies gekopieerd naar klembord.")
+
+    def _open_gateway_in_browser(self) -> None:
+        if self._detected_gateway:
+            webbrowser.open(f"http://{self._detected_gateway}")
+
+    def _mark_manual_router_ready(self) -> None:
+        self._set_step_state("unifi", "done")
+        self.set_status("Router gemarkeerd als ingesteld — ga verder op Stap 3.")
+        self.notebook.select(2)
+
+    def _on_existing_wifi_selected(self, _event: object = None) -> None:
+        choice = self.existing_wifi_var.get().strip()
+        wifi_obj = self._existing_wifi_map.get(choice)
+        if wifi_obj is None:
+            existing_names = {
+                str(w.get("name") or w.get("ssid") or "").strip()
+                for w in self._existing_wifi_map.values()
+            }
+            if self.ssid_var.get().strip() in existing_names:
+                self.ssid_var.set("Toon-Root-Lab")
+            if not self.psk_var.get().strip():
+                self.psk_var.set(self._saved_new_psk or "ToonRoot2026!")
+            self._sync_wifi_mode_fields()
+            self.unifi_feedback_var.set(
+                "Modus: nieuwe test-Wi-Fi aanmaken op het tijdelijke test-VLAN."
+            )
+            return
+
+        cur_psk = self.psk_var.get().strip()
+        if cur_psk:
+            self._saved_new_psk = cur_psk
+        # Maak wachtwoord standaard leeg bij een bestaand Wi-Fi zodat het niet onbedoeld wordt overschreven.
+        self.psk_var.set("")
+
+        name = str(wifi_obj.get("name") or wifi_obj.get("ssid") or "").strip()
+        if name:
+            self.ssid_var.set(name)
+        freqs = wifi_obj.get("broadcastingFrequenciesGHz") or []
+        if isinstance(freqs, list):
+            has_24 = any(float(f) == 2.4 for f in freqs)
+            has_5 = any(float(f) == 5.0 for f in freqs)
+            if has_24 and has_5:
+                self.wifi_band_var.set("2.4+5")
+            else:
+                self.wifi_band_var.set("2.4")
+        self._sync_wifi_mode_fields()
+        self.unifi_feedback_var.set(
+            f"Bestaande Wi-Fi '{name}' gekozen: SSID & frequentie zijn vergrendeld en wachtwoord is optioneel. "
+            "Alleen het tijdelijke test-VLAN wordt aangemaakt en dit Wi-Fi wordt daaraan gekoppeld (en bij Opruimen hersteld)."
+        )
+
+    def _set_step_state(self, key: str, state: str) -> None:
+        styles = {
+            "pending": ("#e2e8f0", "#334155", "#cbd5e1"),
+            "active": ("#fef3c7", "#92400e", "#d97706"),
+            "done": ("#dcfce7", "#14532d", "#16a34a"),
+            "error": ("#fee2e2", "#7f1d1d", "#dc2626"),
+        }
+        bg, fg, border = styles.get(state, styles["pending"])
+        lbl = self._step_badges.get(key)
+        if lbl is not None:
+            lbl.configure(bg=bg, fg=fg, highlightbackground=border)
+
+    def _set_live_check(self, key: str, done: bool, text: str) -> None:
+        lbl = self._live_checks.get(key)
+        if lbl is None:
+            return
+        prefix = "[OK]" if done else "[ ]"
+        color = "#15803d" if done else "#334155"
+        font = ("Segoe UI", 10, "bold") if done else ("Segoe UI", 10)
+        lbl.configure(text=f"{prefix} {text}", fg=color, font=font)
+
+    def _reset_live_checks(self) -> None:
+        self._set_live_check("dns", False, "1. DNS-verzoek feed.hae.int ontvangen (wacht op Toon...)")
+        self._set_live_check("service_center", False, "2. Service Center contact (:31080 token / Boxtalk)")
+        self._set_live_check("upgrade", False, "3. GetUpgrade injectie verstuurd naar Toon")
+        self._set_live_check("payload", False, "4. Payload opgehaald door Toon")
+        self._set_step_state("toon_contact", "pending")
+        self._set_step_state("payload", "pending")
+
+    def _toggle_key_visibility(self) -> None:
+        self.key_entry.configure(show="" if self.show_key_var.get() else "*")
+
+    def _append_log(self, msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}\n"
+
+        def _write() -> None:
+            self.log_box.insert("end", line)
+            line_count = int(self.log_box.index("end-1c").split(".")[0])
+            if line_count > MAX_LOG_LINES:
+                self.log_box.delete("1.0", f"{line_count - MAX_LOG_LINES}.0")
+            self.log_box.see("end")
+
+        self._safe_ui(_write)
+
+    def set_status(self, text: str) -> None:
+        self._safe_ui(lambda: self.status_var.set(text))
+
+    _set_status = set_status
+
+    def _copy_logs(self) -> None:
+        content = self.log_box.get("1.0", "end-1c")
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+        self.set_status("Logs gekopieerd naar klembord.")
+
+    def _save_logs(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="Logs opslaan",
+            defaultextension=".txt",
+            filetypes=[("Tekstbestanden", "*.txt"), ("Alle bestanden", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(self.log_box.get("1.0", "end-1c"))
+            self.set_status(f"Logs opgeslagen naar {path}")
+        except OSError as exc:
+            messagebox.showerror("Opslaan mislukt", f"Kon logs niet opslaan: {exc}")
+
+    def _clear_logs(self) -> None:
+        self.log_box.delete("1.0", "end")
+
+    def _refresh_ips(self) -> list[str]:
+        preferred_subnet = self.subnet_var.get().strip()
+        ips = get_local_ipv4_addresses(preferred_subnet=preferred_subnet)
+        self.ip_combo["values"] = ips
+        if ips and (
+            self.ip_var.get().strip() not in ips
+            or (
+                not is_ip_in_subnet(self.ip_var.get().strip(), preferred_subnet)
+                and is_ip_in_subnet(ips[0], preferred_subnet)
+            )
+        ):
+            self.ip_var.set(ips[0])
+        return ips
+
+    def _on_refresh_ips(self) -> None:
+        self._refresh_ips()
+        if self.router_mode_var.get() == "manual":
+            self._refresh_manual_router_instructions()
+        self._run_preflight_checks()
+
+    def _run_preflight_checks(self) -> None:
+        ips = self._refresh_ips()
+        selected_ip = self.ip_var.get().strip()
+        upstream_dns = self.upstream_dns_var.get().strip()
+        subnet_cidr = self.subnet_var.get().strip()
+        self._detected_gateway = get_default_gateway_ipv4()
+
+        entries: list[tuple[str, str]] = []
+        has_error = False
+        has_warn = False
+
+        # 1. Admin check
+        if is_windows_admin():
+            self.btn_relaunch_admin.configure(state="disabled")
+            entries.append(("ok", "[OK] Windows Administrator-rechten actief (poort UDP/53 binden toegestaan).\n"))
+        else:
+            self.btn_relaunch_admin.configure(state="normal")
+            has_warn = True
+            entries.append(
+                (
+                    "warn",
+                    "[LET OP] Niet gestart als Administrator. Klik hieronder op 'Herstart als Administrator' als UDP/53 of firewall wordt geweigerd.\n",
+                )
+            )
+
+        # 2. Gateway check
+        if self._detected_gateway:
+            entries.append(("ok", f"[OK] Gedetecteerde standaardgateway (router): {self._detected_gateway}\n"))
+        else:
+            has_warn = True
+            entries.append(("warn", "[LET OP] Geen standaardgateway gedetecteerd.\n"))
+
+        # 3. IPv4 check + virtuele adapter + (alleen indien al aangemaakt) test-VLAN subnet check
+        if not ips:
+            has_error = True
+            entries.append(("err", "[FOUT] Geen lokale IPv4-adressen gedetecteerd. Controleer je netwerkverbinding.\n"))
+        else:
+            entries.append(("ok", f"[OK] Gevonden lokale IPv4-adressen: {', '.join(ips)}\n"))
+
+        if not selected_ip or not is_valid_ipv4(selected_ip):
+            has_error = True
+            entries.append(("err", "[FOUT] Geen geldig Laptop IPv4-adres geselecteerd.\n"))
+        else:
+            if is_likely_virtual_ipv4(selected_ip):
+                has_warn = True
+                entries.append(
+                    (
+                        "warn",
+                        f"[LET OP] Geselecteerd IP {selected_ip} lijkt op een virtuele/APIPA-adapter (Docker/WSL/Hyper-V). Kies bij voorkeur je Wi-Fi/LAN-IP.\n",
+                    )
+                )
+            has_active_unifi_vlan = bool(
+                self.created_network_id or self.created_wifi_id or self.modified_wifi_snapshot
+            )
+            if self.router_mode_var.get() == "manual":
+                entries.append(
+                    (
+                        "ok",
+                        f"[OK] Handmatige router-modus actief: stel op je router {selected_ip} in als Primaire DHCP DNS.\n",
+                    )
+                )
+            elif has_active_unifi_vlan:
+                try:
+                    validate_subnet_cidr(subnet_cidr)
+                    if is_ip_in_subnet(selected_ip, subnet_cidr):
+                        entries.append(
+                            ("ok", f"[OK] Laptop IP {selected_ip} valt binnen actief test-VLAN {subnet_cidr}.\n")
+                        )
+                    else:
+                        has_warn = True
+                        entries.append(
+                            (
+                                "warn",
+                                f"[LET OP] Er is een test-VLAN ({subnet_cidr}) aangemaakt, maar Laptop IP {selected_ip} valt daarbuiten. "
+                                "Verbind je laptop met de test-Wi-Fi en klik 'Ververs IP's'.\n",
+                            )
+                        )
+                except ValueError:
+                    pass
+            else:
+                entries.append(
+                    (
+                        "info",
+                        "[INFO] Nog geen test-VLAN actief — gebruik Stap 2 als je er een wilt aanmaken, of draai direct op dit netwerk.\n",
+                    )
+                )
+
+        # 4. Upstream DNS
+        if is_valid_ipv4(upstream_dns):
+            entries.append(("ok", f"[OK] Upstream DNS-server: {upstream_dns}\n"))
+        else:
+            has_error = True
+            entries.append(("err", f"[FOUT] Ongeldig Upstream DNS IPv4-adres: '{upstream_dns}'.\n"))
+
+        # 5. Poorten
+        if self.dns_server and self.dns_server.is_running:
+            entries.append(("ok", f"[OK] DNS-poort UDP/53 is actief in deze app ({self.dns_server.listen_ip}).\n"))
+        else:
+            ok53, bind_host, msg53 = resolve_dns_bind_ip(selected_ip)
+            if ok53:
+                entries.append(("ok", f"[OK] DNS-poort: {msg53}\n"))
+            else:
+                has_error = True
+                owners = get_port_owners(53, "udp")
+                owner_hint = f" Eigenaar: {'; '.join(owners)}." if owners else ""
+                entries.append(
+                    (
+                        "err",
+                        f"[FOUT] DNS-poort: {msg53}.{owner_hint} Gebruik 'Herstart als Administrator' of 'Poort 53 Diagnose' hieronder.\n",
+                    )
+                )
+
+        if self.toon_runtime and self.toon_runtime.bound_sc_port:
+            entries.append(("ok", f"[OK] Service Center TCP/31080 is actief in deze app ({self.toon_runtime.listen_ip}).\n"))
+        else:
+            ok31080, sc_bind_ip, msg31080 = resolve_bind_ip(31080, "tcp", selected_ip)
+            if ok31080:
+                entries.append(("ok", f"[OK] Service Center-poort: {msg31080}\n"))
+            else:
+                has_error = True
+                entries.append(("err", f"[FOUT] Service Center-poort: {msg31080}\n"))
+
+        try:
+            p_port = parse_port(self.payload_port_var.get(), 1024, 65535)
+            if self.toon_runtime and self.toon_runtime.bound_payload_port == p_port:
+                entries.append(("ok", f"[OK] Payload-poort TCP/{p_port} is actief in deze app ({self.toon_runtime.payload_listen_ip}).\n"))
+            else:
+                okpl, pl_bind_ip, msgpl = resolve_bind_ip(p_port, "tcp", selected_ip)
+                if okpl:
+                    entries.append(("ok", f"[OK] Payload-poort: {msgpl}\n"))
+                elif self.auto_payload_port_var.get():
+                    found_pl = find_free_port(p_port + 1, "tcp", preferred_ip=selected_ip)
+                    if found_pl:
+                        has_warn = True
+                        entries.append(
+                            (
+                                "warn",
+                                f"[LET OP] Payload-poort TCP/{p_port} is bezet — bij starten wordt automatisch TCP/{found_pl[0]} gekozen (en in het Toon-script gebruikt).\n",
+                            )
+                        )
+                    else:
+                        has_error = True
+                        entries.append(("err", f"[FOUT] Payload-poort: {msgpl}\n"))
+                else:
+                    has_error = True
+                    entries.append(("err", f"[FOUT] Payload-poort: {msgpl}\n"))
+        except ValueError as exc:
+            has_error = True
+            entries.append(("err", f"[FOUT] Payload-poort: {exc}\n"))
+
+        entries.append(
+            (
+                "info",
+                "\nOpmerking poorten: Toon-firmware vereist vast UDP/53 en TCP/31080. "
+                "De Payload-poort (standaard 8081) wordt dynamisch in het Toon-script gezet en kan wél automatisch uitwijken.",
+            )
+        )
+
+        self.checks_text.delete("1.0", "end")
+        for tag, line in entries:
+            self.checks_text.insert("end", line, tag)
+
+        if has_error:
+            self._set_step_state("preflight", "error")
+        elif has_warn:
+            self._set_step_state("preflight", "active")
+        else:
+            self._set_step_state("preflight", "done")
+
+    def _load_payload_file(self) -> None:
+        path = filedialog.askopenfilename(title="Kies payload-script")
+        if not path:
+            return
+        if not os.path.isfile(path):
+            messagebox.showerror("Bestand niet gevonden", f"Kan bestand niet openen:\n{path}")
+            return
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+        except OSError as exc:
+            messagebox.showerror("Leesfout", f"Kon payloadbestand niet lezen:\n{exc}")
+            return
+        self.payload_editor.delete("1.0", "end")
+        self.payload_editor.insert("1.0", content)
+        self._append_log(f"Payload geladen uit {path}")
+
+    def _set_test_payload(self) -> None:
+        self.payload_editor.delete("1.0", "end")
+        self.payload_editor.insert("1.0", DEFAULT_TEST_PAYLOAD)
+        self._append_log("Test-payload ingesteld: killall -9 qt-gui")
+
+    def _set_diag_payload(self) -> None:
+        self.payload_editor.delete("1.0", "end")
+        self.payload_editor.insert("1.0", SSH_CHECK_PAYLOAD)
+        self._append_log("Diagnose-payload ingesteld (ps/id naar /tmp/toon_root_check.txt)")
+
+    def _selected_console_id(self) -> str | None:
+        if self.conn_mode_var.get() != "cloud":
+            return None
+        return self._console_map.get(self.unifi_console_var.get().strip())
+
+    def _get_unifi_client(self, *, console_id: str | None = None) -> UniFiClient:
+        is_cloud = self.conn_mode_var.get() == "cloud"
+        url = CLOUD_API_BASE_URL if is_cloud else self.unifi_url_var.get().strip()
+        key = self.unifi_key_var.get().strip()
+        if not url or not key:
+            raise ValueError("Vul zowel de Console/API URL als de X-API-Key in.")
+        verify_ssl = True if is_cloud else (not self.unifi_ignore_ssl_var.get())
+        cid = console_id if console_id is not None else self._selected_console_id()
+        return UniFiClient(url, key, verify_ssl=verify_ssl, console_id=cid)
+
+    def _set_unifi_busy(self, busy: bool) -> None:
+        self._unifi_busy = busy
+        self.btn_unifi_sites.configure(state="disabled" if busy else "normal")
+        if busy:
+            for widget, _ in self._step2b_widgets:
+                widget.configure(state="disabled")
+        else:
+            self._set_step2b_unlocked(self._unifi_verified)
+
+    def _run_unifi_bg(
+        self,
+        busy_label: str,
+        worker_fn: Callable[[], object],
+        on_success: Callable[[object], None],
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> None:
+        if self._unifi_busy:
+            return
+        self._set_unifi_busy(True)
+        self.set_status(busy_label)
+
+        def _runner() -> None:
+            try:
+                result = worker_fn()
+            except Exception as exc:
+                self._safe_ui(lambda: self._finish_unifi_error(exc, on_error))
+                return
+            self._safe_ui(lambda: self._finish_unifi_success(result, on_success))
+
+        threading.Thread(target=_runner, name="UniFiAPIWorker", daemon=True).start()
+
+    def _finish_unifi_success(self, result: object, on_success: Callable[[object], None]) -> None:
+        self._set_unifi_busy(False)
+        on_success(result)
+
+    def _finish_unifi_error(
+        self, exc: Exception, on_error: Callable[[Exception], None] | None
+    ) -> None:
+        self._set_unifi_busy(False)
+        self._set_step_state("unifi", "error")
+        self.set_status(f"UniFi-fout: {exc}")
+        self._append_log(f"UniFi fout: {exc}")
+        if on_error is not None:
+            on_error(exc)
+        else:
+            messagebox.showerror("UniFi Fout", str(exc))
+
+    def _unifi_connect_and_verify(self) -> None:
+        is_cloud = self.conn_mode_var.get() == "cloud"
+        try:
+            client = self._get_unifi_client(console_id="")
+        except ValueError as exc:
+            messagebox.showerror("Invoerfout", str(exc))
+            return
+
+        preferred_site = self.unifi_site_var.get().strip()
+        preferred_console_id = self._selected_console_id()
+        try:
+            vlan_id = parse_port(self.vlan_id_var.get(), 1, 4094)
+        except ValueError:
+            vlan_id = 99
+        vlan_name = self.vlan_name_var.get().strip()
+        ssid_name = self.ssid_var.get().strip()
+
+        def _work() -> dict[str, object]:
+            try:
+                consoles: list[dict] = []
+                console_map: dict[str, str] = {}
+                selected_cid: str | None = None
+
+                if is_cloud:
+                    consoles = client.list_consoles()
+                    for host in consoles:
+                        cid, label = format_console_label(host)
+                        if cid:
+                            console_map[label] = cid
+                    all_cids = list(console_map.values())
+                    if preferred_console_id and preferred_console_id in all_cids:
+                        selected_cid = preferred_console_id
+                    elif all_cids:
+                        # Kies bij voorkeur een console met status 'connected'
+                        connected = [
+                            str(h.get("id") or "").strip()
+                            for h in consoles
+                            if str((h.get("reportedState") or {}).get("state") or "").lower() == "connected"
+                        ]
+                        selected_cid = connected[0] if connected else all_cids[0]
+                    client.console_id = selected_cid
+
+                if is_cloud and not selected_cid:
+                    return {
+                        "consoles": consoles,
+                        "console_map": console_map,
+                        "selected_cid": None,
+                        "sites": [],
+                        "site_ids": [],
+                        "target_site": "",
+                        "wifi_list": [],
+                        "conflicts": [],
+                    }
+
+                sites = client.list_sites()
+                site_ids = [sid for s in sites if (sid := extract_resource_id(s))]
+                target_site = preferred_site if preferred_site in site_ids else (site_ids[0] if site_ids else "")
+                conflicts: list[str] = []
+                wifi_list: list[dict] = []
+                if target_site:
+                    wifi_list = client.list_wifi_broadcasts(target_site)
+                    conflicts = client.find_conflicts(
+                        target_site,
+                        vlan_id=vlan_id,
+                        vlan_name=vlan_name,
+                        ssid_name=ssid_name,
+                    )
+                return {
+                    "consoles": consoles,
+                    "console_map": console_map,
+                    "selected_cid": selected_cid,
+                    "sites": sites,
+                    "site_ids": site_ids,
+                    "target_site": target_site,
+                    "wifi_list": wifi_list,
+                    "conflicts": conflicts,
+                }
+            finally:
+                client.close()
+
+        def _done(res_obj: object) -> None:
+            res = res_obj if isinstance(res_obj, dict) else {}
+            consoles = res.get("consoles") if isinstance(res.get("consoles"), list) else []
+            console_map = res.get("console_map") if isinstance(res.get("console_map"), dict) else {}
+            selected_cid = res.get("selected_cid")
+            sites = res.get("sites") if isinstance(res.get("sites"), list) else []
+            site_ids = res.get("site_ids") if isinstance(res.get("site_ids"), list) else []
+            target_site = str(res.get("target_site") or "")
+            wifi_list = res.get("wifi_list") if isinstance(res.get("wifi_list"), list) else []
+            conflicts = res.get("conflicts") if isinstance(res.get("conflicts"), list) else []
+
+            if is_cloud:
+                self._console_map = {str(k): str(v) for k, v in console_map.items()}
+                c_labels = list(self._console_map.keys())
+                self.console_combo["values"] = c_labels or ["[Geen consoles gevonden]"]
+                if not consoles or not selected_cid:
+                    self._set_step2b_unlocked(False)
+                    self.unifi_conn_label.configure(
+                        text="Status: Verbonden met UniFi Cloud, maar geen beheerde consoles gevonden.",
+                        fg="#b71c1c",
+                    )
+                    self._set_step_state("unifi", "error")
+                    messagebox.showinfo("UniFi Cloud", "Geen beheerde consoles gevonden onder deze API-key.")
+                    return
+                for lbl, cid in self._console_map.items():
+                    if cid == selected_cid:
+                        self.unifi_console_var.set(lbl)
+                        break
+            else:
+                self._console_map = {}
+                self.console_combo["values"] = ["[Lokale Console (direct)]"]
+                self.unifi_console_var.set("[Lokale Console (direct)]")
+
+            self._sites_cache = sites
+            if not sites or not site_ids:
+                self._set_step2b_unlocked(False)
+                self.unifi_conn_label.configure(
+                    text="Status: Verbonden, maar geen bruikbare UniFi-sites gevonden.",
+                    fg="#b71c1c",
+                )
+                self._set_step_state("unifi", "error")
+                messagebox.showinfo("UniFi Sites", "Geen sites gevonden op deze console.")
+                return
+
+            self.site_combo["values"] = site_ids
+            if target_site:
+                self.unifi_site_var.set(target_site)
+
+            self._populate_existing_wifi_dropdown(wifi_list)
+
+            if self.auto_save_key_var.get():
+                if not self.profile_var.get().strip():
+                    site_name = str(sites[0].get("name") or "").strip() if sites else ""
+                    self.profile_var.set("UniFi Cloud" if is_cloud else (site_name or "Standaard"))
+                self._save_current_profile(silent=True)
+
+            self._set_step2b_unlocked(True)
+            self._set_step_state("unifi", "active")
+            wifi_count = len(self._existing_wifi_map)
+            console_info = f"{len(consoles)} console(s), " if is_cloud else ""
+            self.unifi_conn_label.configure(
+                text=f"Status: Verbonden ({console_info}{len(sites)} site(s), {wifi_count} bestaande Wi-Fi('s)) — Stap 2B ontgrendeld.",
+                fg="#1b5e20",
+            )
+            summary = "\n".join(
+                f"- {s.get('name', 'site')} (id: {extract_resource_id(s)})" for s in sites
+            )
+            self._append_log(
+                ("UniFi Cloud Connector" if is_cloud else "UniFi-router lokaal")
+                + " verbonden & gecontroleerd:\n"
+                + summary
+            )
+            self.set_status("UniFi verbonden — Stap 2B ontgrendeld.")
+
+            if conflicts:
+                conflict_msg = " ; ".join(str(c) for c in conflicts)
+                self.unifi_feedback_var.set(
+                    f"Let op: Er bestaan al test-resources ({conflict_msg}). "
+                    "Klik op 'Opruimen', kies een ander VLAN/SSID, of selecteer een bestaand Wi-Fi hierboven."
+                )
+                self._append_log(f"Bestaande UniFi-configuratie gevonden: {conflict_msg}")
+            else:
+                self.unifi_feedback_var.set(
+                    f"Verbinding OK ({len(wifi_list)} bestaande Wi-Fi's geladen). Kies '[Nieuwe test-Wi-Fi aanmaken]' of selecteer een bestaand Wi-Fi."
+                )
+
+        def _err(_exc: Exception) -> None:
+            self._set_step2b_unlocked(False)
+            self.unifi_conn_label.configure(
+                text="Status: Verbinding of API-check mislukt (zie melding/logs).",
+                fg="#b71c1c",
+            )
+
+        self._set_step_state("unifi", "active")
+        self._run_unifi_bg("Verbinden & consoles/sites ophalen...", _work, _done, on_error=_err)
+
+    def _on_console_selected(self, _event: object = None) -> None:
+        if not self._unifi_verified or self._unifi_busy or self.conn_mode_var.get() != "cloud":
+            return
+        try:
+            client = self._get_unifi_client()
+        except ValueError as exc:
+            messagebox.showerror("Invoerfout", str(exc))
+            return
+        if not client.console_id:
+            client.close()
+            return
+
+        def _work() -> dict[str, object]:
+            try:
+                sites = client.list_sites()
+                site_ids = [sid for s in sites if (sid := extract_resource_id(s))]
+                target_site = site_ids[0] if site_ids else ""
+                wifi_list = client.list_wifi_broadcasts(target_site) if target_site else []
+                return {"sites": sites, "site_ids": site_ids, "target_site": target_site, "wifi_list": wifi_list}
+            finally:
+                client.close()
+
+        def _done(res_obj: object) -> None:
+            res = res_obj if isinstance(res_obj, dict) else {}
+            sites = res.get("sites") if isinstance(res.get("sites"), list) else []
+            site_ids = res.get("site_ids") if isinstance(res.get("site_ids"), list) else []
+            target_site = str(res.get("target_site") or "")
+            wifi_list = res.get("wifi_list") if isinstance(res.get("wifi_list"), list) else []
+            self._sites_cache = sites
+            self.site_combo["values"] = site_ids
+            self.unifi_site_var.set(target_site)
+            self._populate_existing_wifi_dropdown(wifi_list)
+            self._append_log(
+                f"Console gewisseld -> {len(site_ids)} site(s), {len(self._existing_wifi_map)} Wi-Fi('s) geladen."
+            )
+            self.set_status(f"Console geladen ({len(site_ids)} site(s), {len(self._existing_wifi_map)} Wi-Fi's).")
+
+        self._run_unifi_bg("Sites en Wi-Fi's ophalen van gekozen console...", _work, _done)
+
+    def _on_site_selected(self, _event: object = None) -> None:
+        if self._unifi_verified and not self._unifi_busy:
+            self._refresh_existing_wifis()
+
+    def _refresh_existing_wifis(self) -> None:
+        if not self._unifi_verified:
+            return
+        try:
+            client = self._get_unifi_client()
+            site_id = self.unifi_site_var.get().strip()
+            if not site_id:
+                raise ValueError("Kies eerst een Site ID.")
+        except ValueError as exc:
+            messagebox.showerror("Invoerfout", str(exc))
+            return
+
+        def _work() -> list[dict]:
+            try:
+                return client.list_wifi_broadcasts(site_id)
+            finally:
+                client.close()
+
+        def _done(res_obj: object) -> None:
+            wifi_list = res_obj if isinstance(res_obj, list) else []
+            self._populate_existing_wifi_dropdown(wifi_list)
+            cnt = len(self._existing_wifi_map)
+            self._append_log(f"Wi-Fi-lijst ververst voor site {site_id}: {cnt} netwerk(en) gevonden.")
+            self.set_status(f"{cnt} bestaande Wi-Fi('s) opgehaald voor site {site_id}.")
+
+        self._run_unifi_bg("Bestaande Wi-Fi's ophalen van UniFi...", _work, _done)
+
+    def _populate_existing_wifi_dropdown(self, wifi_list: list[dict]) -> None:
+        self._existing_wifi_map = {}
+        options = ["[Nieuwe test-Wi-Fi aanmaken]"]
+        for wf in wifi_list:
+            if not isinstance(wf, dict):
+                continue
+            wid = extract_resource_id(wf)
+            wname = str(wf.get("name") or wf.get("ssid") or "").strip()
+            if not wid or not wname:
+                continue
+            status_txt = "aan" if wf.get("enabled", True) else "uit"
+            label = f"{wname} ({status_txt}, id: {wid[:8]}...)"
+            self._existing_wifi_map[label] = wf
+            options.append(label)
+        self.existing_wifi_combo["values"] = options
+        if self.existing_wifi_var.get() not in options:
+            self.existing_wifi_var.set(options[0])
+        self._on_existing_wifi_selected()
+
+    # Alias voor eventuele directe calls
+    _unifi_list_sites = _unifi_connect_and_verify
+
+    def _unifi_provision(self) -> None:
+        if not self._unifi_verified:
+            messagebox.showwarning(
+                "Eerst verbinden",
+                "Klik eerst in Stap 2A op '1. Verbind & Haal Consoles/Sites Op'.",
+            )
+            return
+
+        selected_existing = self._existing_wifi_map.get(self.existing_wifi_var.get().strip())
+        target_wifi_id = extract_resource_id(selected_existing) if selected_existing else None
+
+        try:
+            client = self._get_unifi_client()
+            site_id = self.unifi_site_var.get().strip()
+            vlan_id = parse_port(self.vlan_id_var.get(), 1, 4094)
+            net_name = self.vlan_name_var.get().strip()
+            subnet = self.subnet_var.get().strip()
+            dns_ip = self.vlan_dns_var.get().strip()
+            ssid = self.ssid_var.get().strip()
+            psk = self.psk_var.get().strip()
+            if not site_id:
+                raise ValueError("Kies eerst een Site ID in Stap 2B.")
+            if not net_name:
+                raise ValueError("Vul een tijdelijke VLAN-naam in.")
+            if not target_wifi_id:
+                if not ssid:
+                    raise ValueError("Vul een Wi-Fi SSID in.")
+                if len(psk) < 8:
+                    raise ValueError("Wi-Fi wachtwoord moet minimaal 8 tekens lang zijn.")
+            elif psk and len(psk) < 8:
+                raise ValueError("Als je een nieuw Wi-Fi wachtwoord invult, moet dit minimaal 8 tekens lang zijn (of laat leeg).")
+            validate_subnet_cidr(subnet)
+            if not is_valid_ipv4(dns_ip):
+                raise ValueError("Vul een geldig DHCP DNS-IP (IPv4) in voor de Toon.")
+        except ValueError as exc:
+            messagebox.showerror("Invoerfout", str(exc))
+            return
+
+        passphrase_arg: str | None = psk if (not target_wifi_id or psk) else None
+
+        if target_wifi_id:
+            orig_name = str(selected_existing.get("name") or selected_existing.get("ssid") or "") if selected_existing else ""
+            pw_note = (
+                "• Het krijgt tijdelijk het ingevulde wachtwoord."
+                if passphrase_arg is not None
+                else "• Wachtwoord is leeg gelaten: we proberen het bestaande wachtwoord te behouden."
+            )
+            confirm_mod = messagebox.askyesno(
+                "Bestaande Wi-Fi tijdelijk aanpassen",
+                f"Je hebt ervoor gekozen om het bestaande Wi-Fi '{orig_name}' aan te passen.\n\n"
+                f"• Het netwerk wordt gekoppeld aan het nieuwe test-VLAN ({vlan_id} / {subnet}).\n"
+                f"{pw_note}\n"
+                "• Bij 'Opruimen' wordt het test-VLAN verwijderd en wordt deze Wi-Fi hersteld (niet verwijderd).\n\n"
+                "Doorgaan?",
+            )
+            if not confirm_mod:
+                client.close()
+                return
+
+        if not is_ip_in_subnet(dns_ip, subnet):
+            proceed = messagebox.askyesno(
+                "Let op: DNS-IP buiten test-VLAN",
+                f"Het ingestelde DHCP DNS-IP ({dns_ip}) valt buiten subnet {subnet}.\n\n"
+                "Gebruik bij voorkeur een vast IP binnen het test-VLAN (zoals .10) waarop je laptop straks bereikbaar is.\n\n"
+                f"Toch doorgaan met DNS = {dns_ip}?",
+            )
+            if not proceed:
+                client.close()
+                return
+
+        freqs = (2.4,) if self.wifi_band_var.get() == "2.4" else (2.4, 5.0)
+
+        def _work() -> dict[str, object]:
+            created_net_id: str | None = None
+            try:
+                conflicts = client.find_conflicts(
+                    site_id,
+                    vlan_id=vlan_id,
+                    vlan_name=net_name,
+                    ssid_name=ssid,
+                    ignore_wifi_id=target_wifi_id,
+                )
+                if conflicts:
+                    raise ValueError(
+                        "Kan test-omgeving niet aanmaken vanwege bestaande configuratie op UniFi:\n- "
+                        + "\n- ".join(conflicts)
+                        + "\n\nGebruik eerst 'Opruimen' of kies een andere VLAN ID / naam."
+                    )
+
+                snapshot: dict | None = None
+                if target_wifi_id:
+                    snapshot = client.get_wifi_broadcast(site_id, target_wifi_id)
+
+                net_res = client.create_vlan_network(site_id, net_name, vlan_id, subnet, dns_ip)
+                created_net_id = extract_resource_id(net_res)
+
+                try:
+                    if target_wifi_id:
+                        wifi_res = client.update_wifi_broadcast(
+                            site_id,
+                            target_wifi_id,
+                            ssid,
+                            passphrase=passphrase_arg,
+                            network_id=created_net_id,
+                            frequencies_ghz=freqs,
+                            base_config=snapshot,
+                            enabled=True,
+                        )
+                    else:
+                        wifi_res = client.create_wifi_broadcast(
+                            site_id,
+                            ssid,
+                            psk,
+                            network_id=created_net_id,
+                            frequencies_ghz=freqs,
+                        )
+                except Exception as wifi_exc:
+                    return {
+                        "net_id": created_net_id,
+                        "wifi_id": None,
+                        "modified_snapshot": None,
+                        "partial_error": str(wifi_exc),
+                    }
+
+                wifi_id = None if target_wifi_id else extract_resource_id(wifi_res)
+                mod_snap = (target_wifi_id, snapshot or {}) if target_wifi_id else None
+                return {
+                    "net_id": created_net_id,
+                    "wifi_id": wifi_id,
+                    "modified_snapshot": mod_snap,
+                    "partial_error": None,
+                }
+            finally:
+                client.close()
+
+        def _done(res_obj: object) -> None:
+            res = res_obj if isinstance(res_obj, dict) else {}
+            net_id = res.get("net_id")
+            wifi_id = res.get("wifi_id")
+            mod_snap = res.get("modified_snapshot")
+            partial_err = res.get("partial_error")
+
+            if isinstance(net_id, str) and net_id:
+                self.created_network_id = net_id
+                self._append_log(f"UniFi VLAN aangemaakt: {net_name} (VLAN {vlan_id}, id={net_id})")
+            self._refresh_cleanup_status()
+
+            if partial_err:
+                self._set_step_state("unifi", "error")
+                self._append_log(f"UniFi Wi-Fi instellen mislukt (VLAN blijft bewaard voor opruimen): {partial_err}")
+                self.set_status("VLAN aangemaakt, maar Wi-Fi instellen mislukt.")
+                messagebox.showerror(
+                    "Gedeeltelijk mislukt",
+                    f"Het VLAN '{net_name}' (id={net_id}) is aangemaakt, maar de Wi-Fi '{ssid}' mislukte:\n\n"
+                    f"{partial_err}\n\nGebruik 'Opruimen' om het test-VLAN te verwijderen.",
+                )
+                return
+
+            if isinstance(wifi_id, str) and wifi_id:
+                self.created_wifi_id = wifi_id
+                self.modified_wifi_snapshot = None
+                self._append_log(f"UniFi Wi-Fi SSID aangemaakt: {ssid} (id={wifi_id})")
+            elif isinstance(mod_snap, tuple):
+                self.created_wifi_id = None
+                self.modified_wifi_snapshot = mod_snap
+                self._append_log(f"UniFi bestaande Wi-Fi aangepast: {ssid} (id={mod_snap[0]})")
+
+            self._refresh_cleanup_status()
+            self._set_step_state("unifi", "done")
+            self._set_step_state("cleanup", "pending")
+            self.unifi_feedback_var.set(
+                f"Klaar! VLAN {vlan_id} ({net_name}) + Wi-Fi '{ssid}' zijn actief. "
+                f"Verbind je laptop met '{ssid}' (stel eventueel vast IP {dns_ip} in) en ga naar Tab 1 'Ververs IP's'."
+            )
+            self.set_status(f"UniFi VLAN {vlan_id} en Wi-Fi '{ssid}' gereed.")
+            messagebox.showinfo(
+                "UniFi Gereed",
+                f"VLAN {vlan_id} ({net_name}) en Wi-Fi '{ssid}' zijn ingesteld.\n\n"
+                "Volgende stappen:\n"
+                f"1. Verbind deze laptop met Wi-Fi '{ssid}'.\n"
+                f"2. Zorg dat het Laptop-IP overeenkomt met DNS-IP {dns_ip} (bijv. via vast IP of UniFi client-reservering).\n"
+                "3. Ga naar Tab 1 ('Ververs IP's') en daarna Tab 3 ('Start DNS + 31080/Payload').\n"
+                "4. Vergeet na het rooten niet 'Opruimen' te draaien!",
+            )
+
+        self._set_step_state("unifi", "active")
+        self._run_unifi_bg("UniFi VLAN en Wi-Fi configureren...", _work, _done)
+
+    def _unifi_cleanup(self, on_complete: Callable[[], None] | None = None) -> None:
+        try:
+            client = self._get_unifi_client()
+            site_id = self.unifi_site_var.get().strip()
+            if not site_id:
+                raise ValueError("Vul eerst een Site ID in (klik eerst op '1. Verbind & Haal Consoles/Sites Op').")
+        except ValueError as exc:
+            messagebox.showerror("Invoerfout", str(exc))
+            return
+
+        ssid_name = self.ssid_var.get().strip()
+        vlan_name = self.vlan_name_var.get().strip()
+        wifi_id = self.created_wifi_id
+        net_id = self.created_network_id
+        restore_snap = self.modified_wifi_snapshot
+
+        if restore_snap is not None:
+            orig_name = str(restore_snap[1].get("name") or ssid_name)
+            confirm = messagebox.askyesno(
+                "Bevestig opruimen & herstellen",
+                f"Bestaande Wi-Fi '{orig_name}' terugzetten naar het oorspronkelijke netwerk "
+                f"en tijdelijk test-VLAN '{vlan_name}' verwijderen?",
+            )
+            if not confirm:
+                client.close()
+                return
+        elif not wifi_id and not net_id:
+            confirm = messagebox.askyesno(
+                "Opruimen op naam",
+                "Er zijn in deze sessie geen opgeslagen ID's bekend.\n"
+                f"Wil je op de UniFi-router zoeken naar Wi-Fi '{ssid_name}' en netwerk '{vlan_name}' en deze verwijderen?",
+            )
+            if not confirm:
+                client.close()
+                return
+        else:
+            confirm = messagebox.askyesno(
+                "Bevestig opruimen",
+                f"Test Wi-Fi '{ssid_name}' en test-VLAN '{vlan_name}' verwijderen van UniFi?",
+            )
+            if not confirm:
+                client.close()
+                return
+
+        def _work() -> dict[str, list[str]]:
+            try:
+                return client.cleanup_test_resources(
+                    site_id,
+                    wifi_id=wifi_id,
+                    network_id=net_id,
+                    ssid_name=ssid_name,
+                    vlan_name=vlan_name,
+                    restore_wifi=restore_snap,
+                )
+            finally:
+                client.close()
+
+        def _done(removed_obj: object) -> None:
+            removed = removed_obj if isinstance(removed_obj, dict) else {}
+            w_ids = removed.get("wifi_ids", [])
+            rw_ids = removed.get("restored_wifi_ids", [])
+            n_ids = removed.get("network_ids", [])
+            self.created_wifi_id = None
+            self.created_network_id = None
+            self.modified_wifi_snapshot = None
+            self._refresh_cleanup_status()
+            self._set_step_state("unifi", "pending")
+            self._append_log(f"UniFi opgeruimd: herstelde Wi-Fi={rw_ids}, verwijderde Wi-Fi={w_ids}, Netwerken={n_ids}")
+            if w_ids or rw_ids or n_ids:
+                self._set_step_state("cleanup", "done")
+                self.set_status("Test VLAN opgeruimd / Wi-Fi hersteld op UniFi.")
+                self.unifi_feedback_var.set("Test-resources succesvol opgeruimd op UniFi.")
+                if on_complete is None:
+                    messagebox.showinfo(
+                        "Opgeruimd",
+                        f"Resultaat op UniFi:\n- Herstelde Wi-Fi ID's: {rw_ids or 'geen'}\n"
+                        f"- Verwijderde Wi-Fi ID's: {w_ids or 'geen'}\n- Verwijderde Netwerk ID's: {n_ids or 'geen'}",
+                    )
+            else:
+                self.set_status("Geen overeenkomende test-resources gevonden om op te ruimen.")
+                if on_complete is None:
+                    messagebox.showinfo("Niets gevonden", "Geen overeenkomende test-VLAN of Wi-Fi gevonden.")
+
+            if on_complete is not None:
+                on_complete()
+
+        self._run_unifi_bg("Test-VLAN opruimen op UniFi...", _work, _done)
+
+    def _finish_and_cleanup(self) -> None:
+        self.stop_services()
+        if self.created_network_id or self.created_wifi_id or self.modified_wifi_snapshot or self._unifi_verified:
+            self._unifi_cleanup()
+        else:
+            self.set_status("Servers gestopt (geen actieve UniFi test-resources bekend).")
+            messagebox.showinfo(
+                "Afgerond",
+                "Alle lokale servers zijn gestopt.\n"
+                "Als je eerder een test-VLAN op je UniFi-router hebt aangemaakt, verbind dan op Tab 2 en klik op 'Opruimen'.",
+            )
+
+    def _on_runtime_event(self, event_name: str, detail: str) -> None:
+        def _update() -> None:
+            if event_name == "token_requested":
+                self._set_live_check(
+                    "service_center",
+                    True,
+                    f"2. Service Center actief — token aangevraagd door {detail}",
+                )
+                self._set_step_state("toon_contact", "active")
+            elif event_name in ("activation_info", "register_quby", "boxtalk"):
+                self._set_live_check(
+                    "service_center",
+                    True,
+                    f"2. Service Center actief — Boxtalk/activatie ({detail})",
+                )
+                self._set_step_state("toon_contact", "active")
+            elif event_name == "upgrade_sent":
+                self._set_live_check(
+                    "upgrade",
+                    True,
+                    f"3. GetUpgrade injectie verstuurd ({detail})",
+                )
+                self._set_step_state("toon_contact", "done")
+            elif event_name == "payload_delivered":
+                self._set_live_check(
+                    "payload",
+                    True,
+                    f"4. Payload opgehaald door Toon ({detail})!",
+                )
+                self._set_step_state("payload", "done")
+
+        self._safe_ui(_update)
+
+    def _on_dns_toon_ip(self, client_ip: str) -> None:
+        if self._selftest_busy and client_ip == "127.0.0.1":
+            return
+        self._append_log(f"Gedetecteerd Toon/client IP via DNS: {client_ip}")
+
+        def _update() -> None:
+            self._set_live_check(
+                "dns",
+                True,
+                f"1. DNS feed.hae.int opgevraagd door {client_ip}",
+            )
+            self._set_step_state("toon_contact", "active")
+
+        self._safe_ui(_update)
+
+    def start_services(self) -> None:
+        laptop_ip = self.ip_var.get().strip()
+        upstream_dns = self.upstream_dns_var.get().strip() or "1.1.1.1"
+        payload_cmd = self.payload_editor.get("1.0", "end").strip()
+        subnet_cidr = self.subnet_var.get().strip()
+
+        if not is_valid_ipv4(laptop_ip):
+            messagebox.showerror("Ongeldig IP", "Kies eerst een geldig Laptop IPv4-adres op Tab 1.")
+            self.notebook.select(0)
+            return
+        if not is_valid_ipv4(upstream_dns):
+            messagebox.showerror("Ongeldige DNS", "Upstream DNS moet een geldig IPv4-adres zijn (bijv. 1.1.1.1).")
+            self.notebook.select(0)
+            return
+        try:
+            payload_port = parse_port(self.payload_port_var.get(), 1024, 65535)
+        except ValueError as exc:
+            messagebox.showerror("Ongeldige poort", str(exc))
+            self.notebook.select(0)
+            return
+        if not payload_cmd:
+            messagebox.showerror("Lege payload", "Payload-script mag niet leeg zijn.")
+            self.notebook.select(2)
+            return
+
+        if (self.created_network_id or self.created_wifi_id or self.modified_wifi_snapshot) and not is_ip_in_subnet(laptop_ip, subnet_cidr):
+            proceed = messagebox.askyesno(
+                "Laptop-IP buiten test-VLAN",
+                f"Je hebt een test-VLAN ({subnet_cidr}) aangemaakt, maar je geselecteerde Laptop-IP ({laptop_ip}) valt daarbuiten.\n\n"
+                "Verbind bij voorkeur eerst je laptop met de test-Wi-Fi en klik op Tab 1 'Ververs IP's'.\n\n"
+                "Toch de servers starten op dit IP?",
+            )
+            if not proceed:
+                self.notebook.select(0)
+                return
+
+        self.stop_services()
+
+        ok53, dns_bind_ip, msg53 = resolve_dns_bind_ip(laptop_ip)
+        ok31080, sc_bind_ip, msg31080 = resolve_bind_ip(31080, "tcp", laptop_ip)
+        okpl, pl_bind_ip, msgpl = resolve_bind_ip(payload_port, "tcp", laptop_ip)
+
+        if not okpl and self.auto_payload_port_var.get():
+            found_pl = find_free_port(payload_port + 1, "tcp", preferred_ip=laptop_ip)
+            if found_pl is not None:
+                old_port = payload_port
+                payload_port, pl_bind_ip = found_pl
+                okpl = True
+                self.payload_port_var.set(str(payload_port))
+                self._append_log(
+                    f"Payload-poort {old_port} was bezet -> automatisch gekozen: {payload_port} ({pl_bind_ip})"
+                )
+
+        if not (ok53 and ok31080 and okpl):
+            self._run_preflight_checks()
+            messagebox.showerror(
+                "Poortconflict",
+                f"Niet alle benodigde poorten zijn vrij:\n- {msg53}\n- {msg31080}\n- {msgpl}\n\n"
+                "Tip: Gebruik op Tab 1 de knoppen 'Herstart als Administrator' of 'Poort 53 Diagnose'.",
+            )
+            return
+
+        self._reset_live_checks()
+
+        self.dns_server = LocalDNSServer(
+            listen_ip=dns_bind_ip,
+            target_ip=laptop_ip,
+            upstream_dns=upstream_dns,
+            log_fn=self._append_log,
+            on_toon_ip_fn=self._on_dns_toon_ip,
+        )
+        self.toon_runtime = ToonRootRuntime(
+            laptop_ip=laptop_ip,
+            payload_port=payload_port,
+            payload_cmd=payload_cmd,
+            log_fn=self._append_log,
+            status_fn=self.set_status,
+            on_event_fn=self._on_runtime_event,
+            listen_ip=sc_bind_ip,
+            payload_listen_ip=pl_bind_ip,
+        )
+
+        try:
+            self.dns_server.start()
+            self.toon_runtime.start()
+        except Exception as exc:
+            self.stop_services()
+            self._run_preflight_checks()
+            messagebox.showerror(
+                "Startfout",
+                f"Kon servers niet starten:\n{exc}\n\nTip: Start via start_toon_root.bat (als Administrator) als UDP/53 wordt geweigerd.",
+            )
+            return
+
+        self.btn_start.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.btn_selftest.configure(state="normal")
+        self._set_step_state("servers", "done")
+        self.set_status(
+            f"Actief op {laptop_ip} (DNS :53, Service Center :31080, Payload :{payload_port}) — verbind Toon met test-Wi-Fi."
+        )
+        self._run_preflight_checks()
+
+    def _run_selftest(self) -> None:
+        if self._selftest_busy or not self.dns_server or not self.toon_runtime:
+            return
+        dns_port = self.dns_server.bound_port or 53
+        dns_host = self.dns_server.listen_ip if self.dns_server.listen_ip != "0.0.0.0" else "127.0.0.1"
+        sc_host = self.toon_runtime.listen_ip if self.toon_runtime.listen_ip != "0.0.0.0" else "127.0.0.1"
+        pl_host = (
+            self.toon_runtime.payload_listen_ip
+            if self.toon_runtime.payload_listen_ip != "0.0.0.0"
+            else "127.0.0.1"
+        )
+        sc_port = self.toon_runtime.bound_sc_port or 31080
+        pl_port = self.toon_runtime.bound_payload_port or 8081
+        laptop_ip = self.toon_runtime.laptop_ip
+
+        self._selftest_busy = True
+        self.btn_selftest.configure(state="disabled")
+        self.set_status("Lokale zelftest uitvoeren...")
+
+        def _work() -> list[tuple[bool, str]]:
+            return run_local_self_test(
+                laptop_ip,
+                dns_port,
+                sc_port,
+                pl_port,
+                dns_host=dns_host,
+                sc_host=sc_host,
+                payload_host=pl_host,
+            )
+
+        def _done(results: list[tuple[bool, str]]) -> None:
+            self._selftest_busy = False
+            if self.toon_runtime is not None:
+                self.btn_selftest.configure(state="normal")
+            all_ok = all(ok for ok, _ in results)
+            lines = "\n".join(("✓ " if ok else "✗ ") + msg for ok, msg in results)
+            self._append_log("Lokale zelftest resultaat:\n" + lines)
+            if all_ok:
+                self.set_status("Lokale zelftest geslaagd! Klaar voor de Toon.")
+                messagebox.showinfo("Zelftest Geslaagd", lines)
+            else:
+                self.set_status("Lokale zelftest heeft fouten gevonden.")
+                messagebox.showerror("Zelftest Mislukt", lines)
+
+        def _runner() -> None:
+            res = _work()
+            self._safe_ui(lambda: _done(res))
+
+        threading.Thread(target=_runner, name="LocalSelfTest", daemon=True).start()
+
+    def stop_services(self) -> None:
+        if self.dns_server is not None:
+            self.dns_server.stop()
+            self.dns_server = None
+        if self.toon_runtime is not None:
+            self.toon_runtime.stop()
+            self.toon_runtime = None
+
+        if not self._is_closing:
+            self.btn_start.configure(state="normal")
+            self.btn_stop.configure(state="disabled")
+            self.btn_selftest.configure(state="disabled")
+            self._set_step_state("servers", "pending")
+            self.set_status("Gestopt.")
+
+    def _load_settings(self) -> None:
+        """Laad niet-geheime UI-instellingen uit het gebruikersprofiel."""
+        try:
+            with open(self._settings_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        self._loading_settings = True
+        try:
+            mapping = {
+                "upstream_dns": self.upstream_dns_var,
+                "payload_port": self.payload_port_var,
+                "unifi_url": self.unifi_url_var,
+                "unifi_site": self.unifi_site_var,
+                "vlan_id": self.vlan_id_var,
+                "vlan_name": self.vlan_name_var,
+                "subnet": self.subnet_var,
+                "vlan_dns": self.vlan_dns_var,
+                "ssid": self.ssid_var,
+                "wifi_band": self.wifi_band_var,
+            }
+            for key, var in mapping.items():
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    var.set(val.strip())
+            if isinstance(data.get("auto_save_key"), bool):
+                self.auto_save_key_var.set(data["auto_save_key"])
+            if data.get("router_mode") in ("unifi", "manual"):
+                self.router_mode_var.set(data["router_mode"])
+        finally:
+            self._loading_settings = False
+
+    def _init_profiles_ui(self) -> None:
+        names = self.profile_store.list_profile_names()
+        self.profile_combo["values"] = names
+        target = self.profile_store.last_profile
+        if target and target in names:
+            self.profile_var.set(target)
+            self._apply_profile(target)
+        elif names:
+            self.profile_var.set(names[0])
+            self._apply_profile(names[0])
+        else:
+            self._update_profile_key_status()
+
+    def _update_profile_key_status(self) -> None:
+        prof = self.profile_store.get_profile(self.profile_var.get().strip())
+        if prof is not None and prof.has_saved_key:
+            self.profile_key_status_var.set("Key status: Versleutelde API-key opgeslagen (DPAPI).")
+        else:
+            self.profile_key_status_var.set("Key status: Geen opgeslagen API-key voor dit profiel.")
+
+    def _apply_profile(self, name: str) -> None:
+        prof = self.profile_store.get_profile(name)
+        if prof is None:
+            self._update_profile_key_status()
+            return
+        self._loading_settings = True
+        try:
+            self.conn_mode_var.set("cloud" if prof.connection_mode == "cloud" else "local")
+            self.unifi_url_var.set(CLOUD_API_BASE_URL if prof.connection_mode == "cloud" else prof.unifi_url)
+            if prof.connection_mode != "cloud" and prof.unifi_url:
+                self._last_local_url = prof.unifi_url
+            if prof.console_id:
+                self._console_map = {prof.console_id: prof.console_id}
+                self.console_combo["values"] = [prof.console_id]
+                self.unifi_console_var.set(prof.console_id)
+            else:
+                self._console_map = {}
+                self.console_combo["values"] = ["[Lokale Console (direct)]"]
+                self.unifi_console_var.set("[Lokale Console (direct)]")
+            self.unifi_site_var.set(prof.site_id)
+            self.vlan_id_var.set(prof.vlan_id)
+            self.vlan_name_var.set(prof.vlan_name)
+            self.subnet_var.set(prof.subnet)
+            self.vlan_dns_var.set(prof.vlan_dns)
+            self.ssid_var.set(prof.ssid)
+            self.wifi_band_var.set(prof.wifi_band)
+            self.unifi_ignore_ssl_var.set(prof.ignore_ssl)
+            self.unifi_key_var.set(self.profile_store.get_api_key(prof.name))
+        finally:
+            self._loading_settings = False
+
+        self._sync_mode_widgets()
+        self._set_step2b_unlocked(False)
+        self.unifi_conn_label.configure(
+            text=f"Status: Profiel '{prof.name}' geladen — klik op '1. Verbind & Haal Consoles/Sites Op'.",
+            fg="#555555",
+        )
+        self._update_profile_key_status()
+        self._refresh_ips()
+        self._run_preflight_checks()
+
+    def _on_profile_selected(self, _event: object = None) -> None:
+        self._apply_profile(self.profile_var.get().strip())
+
+    def _save_current_profile(self, silent: bool = False) -> bool:
+        name = self.profile_var.get().strip()
+        if not name:
+            if not silent:
+                messagebox.showerror("Profielnaam vereist", "Vul een profielnaam in (bijv. 'Klant X').")
+            return False
+        url = self.unifi_url_var.get().strip()
+        if not url:
+            if not silent:
+                messagebox.showerror("URL vereist", "Vul een geldige UniFi Console URL of IP in.")
+            return False
+
+        key = self.unifi_key_var.get().strip()
+        prof = SiteProfile(
+            name=name,
+            connection_mode=self.conn_mode_var.get(),
+            unifi_url=url,
+            console_id=self._selected_console_id() or "",
+            site_id=self.unifi_site_var.get().strip(),
+            vlan_id=self.vlan_id_var.get().strip(),
+            vlan_name=self.vlan_name_var.get().strip(),
+            subnet=self.subnet_var.get().strip(),
+            vlan_dns=self.vlan_dns_var.get().strip(),
+            ssid=self.ssid_var.get().strip(),
+            wifi_band=self.wifi_band_var.get().strip(),
+            ignore_ssl=bool(self.unifi_ignore_ssl_var.get()),
+        )
+        try:
+            self.profile_store.upsert_profile(prof, api_key=key)
+        except Exception as exc:
+            if not silent:
+                messagebox.showerror("Opslaan mislukt", f"Kon profiel/API-key niet opslaan: {exc}")
+            self._append_log(f"Fout bij opslaan profiel '{name}': {exc}")
+            return False
+
+        self.profile_combo["values"] = self.profile_store.list_profile_names()
+        self._update_profile_key_status()
+        self._append_log(
+            f"Profiel '{name}' opgeslagen ({'met versleutelde API-key' if key else 'zonder API-key'})."
+        )
+        if not silent:
+            self.set_status(f"Profiel '{name}' opgeslagen.")
+            messagebox.showinfo(
+                "Profiel opgeslagen",
+                f"Profiel '{name}' is opgeslagen"
+                + (" (API-key versleuteld via Windows DPAPI)." if key else " (zonder API-key)."),
+            )
+        return True
+
+    def _save_profile_manual(self) -> None:
+        self._save_current_profile(silent=False)
+
+    def _delete_saved_api_key(self) -> None:
+        name = self.profile_var.get().strip()
+        if not name:
+            return
+        prof = self.profile_store.get_profile(name)
+        has_stored = prof is not None and prof.has_saved_key
+        if not has_stored and not self.unifi_key_var.get().strip():
+            messagebox.showinfo("Geen key", f"Er is geen opgeslagen API-key voor profiel '{name}'.")
+            return
+        if not messagebox.askyesno(
+            "API-key verwijderen",
+            f"Opgeslagen API-key voor profiel '{name}' verwijderen?",
+        ):
+            return
+        self.profile_store.delete_api_key(name)
+        self.unifi_key_var.set("")
+        self._update_profile_key_status()
+        self._append_log(f"Opgeslagen API-key verwijderd voor profiel '{name}'.")
+        self.set_status(f"API-key voor '{name}' verwijderd.")
+
+    def _delete_profile(self) -> None:
+        name = self.profile_var.get().strip()
+        if not name or self.profile_store.get_profile(name) is None:
+            messagebox.showinfo("Onbekend profiel", f"Profiel '{name}' is niet opgeslagen.")
+            return
+        if not messagebox.askyesno(
+            "Profiel verwijderen",
+            f"Profiel '{name}' (inclusief eventueel opgeslagen API-key) volledig verwijderen?",
+        ):
+            return
+        self.profile_store.delete_profile(name)
+        names = self.profile_store.list_profile_names()
+        self.profile_combo["values"] = names
+        self.unifi_key_var.set("")
+        if names:
+            self.profile_var.set(names[0])
+            self._apply_profile(names[0])
+        else:
+            self.profile_var.set("Standaard")
+            self._update_profile_key_status()
+        self._append_log(f"Profiel '{name}' verwijderd.")
+        self.set_status(f"Profiel '{name}' verwijderd.")
+
+    def _save_settings(self) -> None:
+        """Sla niet-geheime UI-instellingen op (zonder API-key of Wi-Fi wachtwoord)."""
+        data = {
+            "upstream_dns": self.upstream_dns_var.get().strip(),
+            "payload_port": self.payload_port_var.get().strip(),
+            "unifi_url": self.unifi_url_var.get().strip(),
+            "unifi_site": self.unifi_site_var.get().strip(),
+            "vlan_id": self.vlan_id_var.get().strip(),
+            "vlan_name": self.vlan_name_var.get().strip(),
+            "subnet": self.subnet_var.get().strip(),
+            "vlan_dns": self.vlan_dns_var.get().strip(),
+            "ssid": self.ssid_var.get().strip(),
+            "wifi_band": self.wifi_band_var.get().strip(),
+            "auto_save_key": bool(self.auto_save_key_var.get()),
+            "router_mode": self.router_mode_var.get(),
+        }
+        try:
+            with open(self._settings_path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2)
+        except OSError:
+            pass
+
+    def _finalize_close(self) -> None:
+        self._is_closing = True
+        self._save_settings()
+        self.stop_services()
+        if self.root.winfo_exists():
+            self.root.destroy()
+
+    def _on_close(self) -> None:
+        if self.created_network_id or self.created_wifi_id or self.modified_wifi_snapshot:
+            choice = messagebox.askyesnocancel(
+                "Test-VLAN nog actief",
+                f"Het test-VLAN ('{self.vlan_name_var.get().strip()}') / test-Wi-Fi ('{self.ssid_var.get().strip()}') staat nog actief op UniFi.\n\n"
+                "Wil je dit eerst opruimen voordat je afsluit?",
+            )
+            if choice is None:
+                return
+            if choice is True:
+                self._unifi_cleanup(on_complete=self._finalize_close)
+                return
+
+        self._finalize_close()
+
+
+def main() -> None:
+    if os.name == "nt":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    root = tk.Tk()
+    ToonRootGUI(root)
+    root.mainloop()

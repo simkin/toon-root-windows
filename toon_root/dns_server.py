@@ -1,0 +1,307 @@
+"""Lichtgewicht lokale UDP DNS-server met RFC 1035 codec (geen externe dependencies)."""
+
+from __future__ import annotations
+
+import ipaddress
+import socket
+import struct
+import threading
+from dataclasses import dataclass
+from typing import Callable
+
+QTYPE_A = 1
+QTYPE_AAAA = 28
+QTYPE_ANY = 255
+QCLASS_IN = 1
+
+RCODE_NOERROR = 0
+RCODE_SERVFAIL = 2
+RCODE_NXDOMAIN = 3
+
+BLOCKED_DOMAINS = frozenset({"iot.eu-west-1.amazonaws.com", "iot.amazonaws.com"})
+INTERCEPT_DOMAIN = "feed.hae.int"
+
+
+@dataclass(frozen=True)
+class DnsQuery:
+    """Geparste DNS-vraag uit een UDP-pakket."""
+
+    tx_id: int
+    flags: int
+    qname: str
+    qtype: int
+    qclass: int
+    question_end: int
+
+
+def _qtype_label(qtype: int) -> str:
+    return {
+        QTYPE_A: "A",
+        QTYPE_AAAA: "AAAA",
+        2: "NS",
+        5: "CNAME",
+        12: "PTR",
+        15: "MX",
+        16: "TXT",
+        QTYPE_ANY: "ANY",
+    }.get(qtype, f"TYPE{qtype}")
+
+
+def parse_dns_query(packet: bytes) -> DnsQuery:
+    """Parse een standaard DNS-querypakket volgens RFC 1035."""
+    if len(packet) < 12:
+        raise ValueError("DNS-pakket is korter dan 12 bytes.")
+
+    tx_id, flags, qdcount, _, _, _ = struct.unpack("!HHHHHH", packet[:12])
+    if qdcount < 1:
+        raise ValueError("DNS-pakket bevat geen vraagsectie.")
+
+    labels: list[str] = []
+    offset = 12
+    visited_limit = len(packet)
+    while True:
+        if offset >= visited_limit:
+            raise ValueError("DNS-qname is afgekapt.")
+        length = packet[offset]
+        offset += 1
+        if length == 0:
+            break
+        if length >= 64:
+            raise ValueError("Onverwachte DNS-compressiepointer in query-vraag.")
+        if offset + length > visited_limit:
+            raise ValueError("DNS-label overschrijdt pakketlengte.")
+        labels.append(packet[offset : offset + length].decode("ascii", errors="replace"))
+        offset += length
+
+    if offset + 4 > len(packet):
+        raise ValueError("DNS-vraagtype/klasse ontbreekt.")
+    qtype, qclass = struct.unpack("!HH", packet[offset : offset + 4])
+    offset += 4
+
+    qname = ".".join(labels).lower()
+    return DnsQuery(
+        tx_id=tx_id,
+        flags=flags,
+        qname=qname,
+        qtype=qtype,
+        qclass=qclass,
+        question_end=offset,
+    )
+
+
+def _response_flags(request_flags: int, rcode: int, authoritative: bool = True) -> int:
+    rd = request_flags & 0x0100
+    aa = 0x0400 if authoritative else 0
+    ra = 0x0080
+    return 0x8000 | aa | rd | ra | (rcode & 0x000F)
+
+
+def build_a_reply(packet: bytes, query: DnsQuery, target_ip: str, ttl: int = 30) -> bytes:
+    """Bouw een DNS-antwoordpakket met één IPv4 A-record."""
+    rdata = ipaddress.IPv4Address(target_ip).packed
+    header = struct.pack(
+        "!HHHHHH",
+        query.tx_id,
+        _response_flags(query.flags, RCODE_NOERROR, authoritative=True),
+        1,
+        1,
+        0,
+        0,
+    )
+    question = packet[12 : query.question_end]
+    answer = struct.pack("!HHHIH", 0xC00C, QTYPE_A, QCLASS_IN, ttl, 4) + rdata
+    return header + question + answer
+
+
+def build_empty_reply(packet: bytes, query: DnsQuery, rcode: int = RCODE_NOERROR) -> bytes:
+    """Bouw een DNS-antwoordpakket zonder answer-records (bijv. NOERROR of SERVFAIL)."""
+    header = struct.pack(
+        "!HHHHHH",
+        query.tx_id,
+        _response_flags(query.flags, rcode, authoritative=(rcode == RCODE_NOERROR)),
+        1,
+        0,
+        0,
+        0,
+    )
+    question = packet[12 : query.question_end]
+    return header + question
+
+
+class LocalDNSServer:
+    """UDP DNS-server: stuurt feed.hae.int naar target_ip, blokkeert AWS IoT, forwardt overige queries."""
+
+    def __init__(
+        self,
+        listen_ip: str,
+        target_ip: str,
+        upstream_dns: str,
+        log_fn: Callable[[str], None],
+        on_toon_ip_fn: Callable[[str], None],
+        listen_port: int = 53,
+        upstream_timeout: float = 2.0,
+        on_feed_hit_fn: Callable[[str], None] | None = None,
+    ):
+        self.listen_ip = listen_ip
+        self.listen_port = int(listen_port)
+        self.target_ip = target_ip
+        self.upstream_dns = upstream_dns
+        self.upstream_timeout = float(upstream_timeout)
+        self.log = log_fn
+        self.on_toon_ip = on_toon_ip_fn
+        self.on_feed_hit = on_feed_hit_fn
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self._bound_port: int | None = None
+        self._seen_clients: set[str] = set()
+        self._stats = {"total": 0, "feed": 0, "blocked": 0, "forwarded": 0, "errors": 0}
+
+    @property
+    def bound_port(self) -> int | None:
+        with self._lock:
+            return self._bound_port
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def get_stats(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._stats)
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._seen_clients.clear()
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.settimeout(0.5)
+                sock.bind((self.listen_ip, self.listen_port))
+                self._bound_port = sock.getsockname()[1]
+            except OSError:
+                sock.close()
+                raise
+
+            self._sock = sock
+            self._thread = threading.Thread(
+                target=self._serve,
+                name="ToonLocalDNSServer",
+                daemon=True,
+            )
+            self._thread.start()
+
+        self.log(
+            f"DNS gestart op {self.listen_ip}:{self._bound_port} -> {INTERCEPT_DOMAIN} wijst naar {self.target_ip}"
+        )
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_event.set()
+            sock = self._sock
+            thread = self._thread
+            self._sock = None
+            self._thread = None
+            self._bound_port = None
+
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError as exc:
+                self.log(f"Waarschuwing bij sluiten DNS-socket: {exc}")
+
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=2.0)
+
+        self.log("DNS-server gestopt.")
+
+    def _forward_query(self, raw_data: bytes) -> bytes | None:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as fwd:
+                fwd.settimeout(self.upstream_timeout)
+                fwd.sendto(raw_data, (self.upstream_dns, 53))
+                resp, _ = fwd.recvfrom(4096)
+                return resp
+        except OSError as exc:
+            self.log(f"DNS upstream-fout ({self.upstream_dns}): {exc}")
+            return None
+
+    def _safe_sendto(self, payload: bytes, addr: tuple[str, int]) -> None:
+        sock = self._sock
+        if sock is None or self._stop_event.is_set():
+            return
+        try:
+            sock.sendto(payload, addr)
+        except OSError as exc:
+            if not self._stop_event.is_set():
+                self.log(f"DNS verzendfout naar {addr[0]}:{addr[1]}: {exc}")
+
+    def _inc_stat(self, key: str) -> None:
+        with self._lock:
+            self._stats[key] = self._stats.get(key, 0) + 1
+
+    def _process_packet(self, data: bytes, client_ip: str) -> bytes | None:
+        self._inc_stat("total")
+        try:
+            query = parse_dns_query(data)
+            qname = query.qname
+            qtype_str = _qtype_label(query.qtype)
+
+            if qname == INTERCEPT_DOMAIN:
+                self._inc_stat("feed")
+                if client_ip not in self._seen_clients:
+                    self._seen_clients.add(client_ip)
+                    self.on_toon_ip(client_ip)
+                if self.on_feed_hit is not None:
+                    self.on_feed_hit(client_ip)
+
+                if query.qtype in (QTYPE_A, QTYPE_ANY):
+                    self.log(f"DNS {client_ip} -> {qname} ({qtype_str}) => {self.target_ip}")
+                    return build_a_reply(data, query, self.target_ip, ttl=30)
+                self.log(f"DNS {client_ip} -> {qname} ({qtype_str}) => leeg NOERROR")
+                return build_empty_reply(data, query, rcode=RCODE_NOERROR)
+
+            if qname in BLOCKED_DOMAINS:
+                self._inc_stat("blocked")
+                if query.qtype in (QTYPE_A, QTYPE_ANY):
+                    self.log(f"DNS {client_ip} -> {qname} ({qtype_str}) => 0.0.0.0 (geblokkeerd)")
+                    return build_a_reply(data, query, "0.0.0.0", ttl=30)
+                return build_empty_reply(data, query, rcode=RCODE_NOERROR)
+
+            forwarded = self._forward_query(data)
+            if forwarded is not None:
+                self._inc_stat("forwarded")
+                return forwarded
+
+            self._inc_stat("errors")
+            return build_empty_reply(data, query, rcode=RCODE_SERVFAIL)
+        except Exception as exc:
+            self._inc_stat("errors")
+            self.log(f"DNS parse-fout van {client_ip}: {exc}")
+            return None
+
+    def _serve(self) -> None:
+        while not self._stop_event.is_set():
+            sock = self._sock
+            if sock is None:
+                break
+            try:
+                data, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except ConnectionResetError:
+                # Op Windows kan ICMP Port Unreachable WSAECONNRESET veroorzaken op een UDP-socket.
+                continue
+            except OSError as exc:
+                if not self._stop_event.is_set():
+                    self.log(f"DNS-socket gestopt door fout: {exc}")
+                break
+
+            reply = self._process_packet(data, addr[0])
+            if reply is not None:
+                self._safe_sendto(reply, addr)

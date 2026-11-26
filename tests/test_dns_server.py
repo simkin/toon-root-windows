@@ -1,0 +1,153 @@
+import socket
+import struct
+import threading
+import unittest
+
+from toon_root.dns_server import (
+    QTYPE_A,
+    QTYPE_AAAA,
+    RCODE_NOERROR,
+    RCODE_SERVFAIL,
+    LocalDNSServer,
+    build_a_reply,
+    parse_dns_query,
+)
+
+
+def _encode_qname(domain: str) -> bytes:
+    parts = [p.encode("ascii") for p in domain.strip(".").split(".") if p]
+    return b"".join(bytes([len(p)]) + p for p in parts) + b"\x00"
+
+
+def _make_dns_query(domain: str, qtype: int = QTYPE_A, tx_id: int = 0x1234) -> bytes:
+    header = struct.pack("!HHHHHH", tx_id, 0x0100, 1, 0, 0, 0)
+    question = _encode_qname(domain) + struct.pack("!HH", qtype, 1)
+    return header + question
+
+
+class DnsServerTests(unittest.TestCase):
+    def test_parse_dns_query_and_validation(self):
+        pkt = _make_dns_query("feed.hae.int", QTYPE_A, tx_id=0xABCD)
+        q = parse_dns_query(pkt)
+        self.assertEqual(q.tx_id, 0xABCD)
+        self.assertEqual(q.qname, "feed.hae.int")
+        self.assertEqual(q.qtype, QTYPE_A)
+
+        with self.assertRaises(ValueError):
+            parse_dns_query(b"short")
+
+    def test_process_packet_intercepts_blocks_and_forwards(self):
+        logs: list[str] = []
+        toon_ips: list[str] = []
+
+        srv = LocalDNSServer(
+            listen_ip="127.0.0.1",
+            target_ip="192.168.99.50",
+            upstream_dns="1.1.1.1",
+            log_fn=logs.append,
+            on_toon_ip_fn=toon_ips.append,
+            listen_port=0,
+            upstream_timeout=0.2,
+        )
+
+        # 1. Intercept feed.hae.int A -> target_ip
+        resp = srv._process_packet(_make_dns_query("feed.hae.int", QTYPE_A, 0x1111), "192.168.99.77")
+        self.assertIsNotNone(resp)
+        assert resp is not None
+        self.assertEqual(resp[:2], b"\x11\x11")
+        self.assertTrue(resp.endswith(socket.inet_aton("192.168.99.50")))
+        self.assertEqual(toon_ips, ["192.168.99.77"])
+
+        # Duplicate query from same IP should not re-trigger on_toon_ip
+        srv._process_packet(_make_dns_query("feed.hae.int", QTYPE_A, 0x1112), "192.168.99.77")
+        self.assertEqual(toon_ips, ["192.168.99.77"])
+
+        # 2. feed.hae.int AAAA -> empty NOERROR
+        resp_aaaa = srv._process_packet(_make_dns_query("feed.hae.int", QTYPE_AAAA, 0x2222), "192.168.99.77")
+        assert resp_aaaa is not None
+        _, flags, _, ancount, _, _ = struct.unpack("!HHHHHH", resp_aaaa[:12])
+        self.assertEqual(flags & 0x0F, RCODE_NOERROR)
+        self.assertEqual(ancount, 0)
+
+        # 3. Blocked AWS IoT -> 0.0.0.0
+        resp_blk = srv._process_packet(
+            _make_dns_query("iot.eu-west-1.amazonaws.com", QTYPE_A, 0x3333),
+            "192.168.99.77",
+        )
+        assert resp_blk is not None
+        self.assertTrue(resp_blk.endswith(socket.inet_aton("0.0.0.0")))
+
+        # 4. Upstream failure -> SERVFAIL instead of silent drop
+        srv._forward_query = lambda raw: None  # type: ignore[method-assign]
+        resp_fail = srv._process_packet(_make_dns_query("example.com", QTYPE_A, 0x4444), "192.168.99.77")
+        assert resp_fail is not None
+        _, flags_fail, _, _, _, _ = struct.unpack("!HHHHHH", resp_fail[:12])
+        self.assertEqual(flags_fail & 0x0F, RCODE_SERVFAIL)
+
+        # 5. Upstream success via mocked forwarder
+        def fake_forward(raw: bytes) -> bytes:
+            q = parse_dns_query(raw)
+            return build_a_reply(raw, q, "93.184.216.34", ttl=60)
+
+        srv._forward_query = fake_forward  # type: ignore[method-assign]
+        resp_fwd = srv._process_packet(_make_dns_query("example.com", QTYPE_A, 0x5555), "192.168.99.77")
+        assert resp_fwd is not None
+        self.assertTrue(resp_fwd.endswith(socket.inet_aton("93.184.216.34")))
+
+        stats = srv.get_stats()
+        self.assertEqual(stats["feed"], 3)
+        self.assertEqual(stats["blocked"], 1)
+        self.assertEqual(stats["forwarded"], 1)
+        self.assertEqual(stats["errors"], 1)
+
+    def test_start_and_stop_lifecycle_binds_and_joins_cleanly(self):
+        srv = LocalDNSServer(
+            listen_ip="127.0.0.1",
+            target_ip="192.168.99.50",
+            upstream_dns="1.1.1.1",
+            log_fn=lambda _: None,
+            on_toon_ip_fn=lambda _: None,
+            listen_port=0,
+        )
+        srv.start()
+        try:
+            self.assertTrue(srv.is_running)
+            self.assertIsNotNone(srv.bound_port)
+        finally:
+            srv.stop()
+
+        self.assertFalse(srv.is_running)
+        self.assertIsNone(srv.bound_port)
+
+    def test_dns_server_survives_windows_connection_reset_on_recvfrom(self):
+        srv = LocalDNSServer(
+            listen_ip="127.0.0.1",
+            target_ip="192.168.99.50",
+            upstream_dns="1.1.1.1",
+            log_fn=lambda _: None,
+            on_toon_ip_fn=lambda _: None,
+            listen_port=0,
+        )
+        calls = {"n": 0}
+        done_evt = threading.Event()
+
+        class FakeSock:
+            def recvfrom(self, size):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise ConnectionResetError("WSAECONNRESET")
+                done_evt.set()
+                srv._stop_event.set()
+                raise socket.timeout()
+
+            def close(self):
+                pass
+
+        srv._sock = FakeSock()  # type: ignore[assignment]
+        srv._serve()
+        self.assertTrue(done_evt.is_set())
+        self.assertGreaterEqual(calls["n"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

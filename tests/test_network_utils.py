@@ -1,0 +1,154 @@
+import socket
+import unittest
+from unittest.mock import MagicMock, patch
+
+from toon_root.network_utils import (
+    find_free_port,
+    get_default_gateway_ipv4,
+    get_local_ipv4_addresses,
+    is_ip_in_subnet,
+    is_likely_virtual_ipv4,
+    is_port_free,
+    is_valid_ipv4,
+    parse_port,
+    resolve_bind_ip,
+    resolve_dns_bind_ip,
+    suggest_static_ip_in_subnet,
+    validate_subnet_cidr,
+)
+
+
+class NetworkUtilsTests(unittest.TestCase):
+    def test_is_valid_ipv4(self):
+        self.assertTrue(is_valid_ipv4("192.168.99.10"))
+        self.assertTrue(is_valid_ipv4(" 1.1.1.1 "))
+        self.assertFalse(is_valid_ipv4("999.1.1.1"))
+        self.assertFalse(is_valid_ipv4("not-an-ip"))
+        self.assertFalse(is_valid_ipv4(""))
+
+    def test_parse_port(self):
+        self.assertEqual(parse_port("8081", 1024, 65535), 8081)
+        with self.assertRaises(ValueError):
+            parse_port("", 1024, 65535)
+        with self.assertRaises(ValueError):
+            parse_port("abc", 1024, 65535)
+        with self.assertRaises(ValueError):
+            parse_port("80", 1024, 65535)
+        with self.assertRaises(ValueError):
+            parse_port("70000", 1024, 65535)
+
+    def test_validate_subnet_cidr_and_membership(self):
+        iface, net = validate_subnet_cidr("192.168.99.1/24")
+        self.assertEqual(str(iface.ip), "192.168.99.1")
+        self.assertEqual(str(net), "192.168.99.0/24")
+
+        # Network address gets normalized to .1 gateway
+        iface2, _ = validate_subnet_cidr("192.168.99.0/24")
+        self.assertEqual(str(iface2.ip), "192.168.99.1")
+
+        self.assertTrue(is_ip_in_subnet("192.168.99.42", "192.168.99.1/24"))
+        self.assertFalse(is_ip_in_subnet("192.168.1.42", "192.168.99.1/24"))
+        self.assertFalse(is_ip_in_subnet("invalid", "192.168.99.1/24"))
+
+        with self.assertRaises(ValueError):
+            validate_subnet_cidr("192.168.99.1")
+        with self.assertRaises(ValueError):
+            validate_subnet_cidr("192.168.99.1/31")
+
+    def test_get_local_ipv4_addresses_filters_loopback_and_closes_socket(self):
+        fake_sock = MagicMock()
+        fake_sock.getsockname.return_value = ("192.168.99.25", 12345)
+
+        fake_addrinfo = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.10.2", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.15", 0)),
+        ]
+
+        with patch("toon_root.network_utils.socket.gethostname", return_value="laptop"), patch(
+            "toon_root.network_utils.socket.getaddrinfo", return_value=fake_addrinfo
+        ), patch("toon_root.network_utils.socket.socket", return_value=fake_sock):
+            ips = get_local_ipv4_addresses()
+
+        self.assertEqual(ips, ["192.168.1.15", "192.168.99.25", "169.254.10.2"])
+        fake_sock.close.assert_called_once()
+
+    def test_get_local_ipv4_addresses_closes_socket_on_error(self):
+        fake_sock = MagicMock()
+        fake_sock.connect.side_effect = OSError("network unreachable")
+
+        with patch("toon_root.network_utils.socket.gethostname", side_effect=OSError("no host")), patch(
+            "toon_root.network_utils.socket.socket", return_value=fake_sock
+        ):
+            ips = get_local_ipv4_addresses()
+
+        self.assertEqual(ips, [])
+        fake_sock.close.assert_called_once()
+
+    def test_is_port_free_detects_bound_port(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen(1)
+            port = occupied.getsockname()[1]
+
+            free, msg = is_port_free(port, "tcp", host="127.0.0.1")
+            self.assertFalse(free)
+            self.assertIn(str(port), msg)
+
+        free_after, _ = is_port_free(port, "tcp", host="127.0.0.1")
+        self.assertTrue(free_after)
+
+        with self.assertRaises(ValueError):
+            is_port_free(8080, "icmp")
+
+    def test_suggest_static_ip_and_virtual_ip_detection(self):
+        self.assertEqual(suggest_static_ip_in_subnet("192.168.99.1/24"), "192.168.99.10")
+        self.assertIsNone(suggest_static_ip_in_subnet("invalid"))
+        self.assertTrue(is_likely_virtual_ipv4("172.18.0.1"))
+        self.assertTrue(is_likely_virtual_ipv4("169.254.10.5"))
+        self.assertFalse(is_likely_virtual_ipv4("192.168.99.10"))
+
+    def test_preferred_subnet_sorts_first_and_gateway_runs_safely(self):
+        fake_sock = MagicMock()
+        fake_sock.getsockname.return_value = ("192.168.1.50", 12345)
+        fake_addrinfo = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.20.0.1", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.99.10", 0)),
+        ]
+        with patch("toon_root.network_utils.socket.gethostname", return_value="laptop"), patch(
+            "toon_root.network_utils.socket.getaddrinfo", return_value=fake_addrinfo
+        ), patch("toon_root.network_utils.socket.socket", return_value=fake_sock):
+            ips = get_local_ipv4_addresses(preferred_subnet="192.168.99.1/24")
+        self.assertEqual(ips, ["192.168.99.10", "192.168.1.50", "172.20.0.1"])
+
+        gw = get_default_gateway_ipv4()
+        if gw is not None:
+            self.assertTrue(is_valid_ipv4(gw))
+
+    def test_resolve_dns_bind_ip_falls_back_to_laptop_ip(self):
+        with patch(
+            "toon_root.network_utils.is_port_free",
+            side_effect=[
+                (False, "UDP/53 op 0.0.0.0 geblokkeerd"),
+                (True, "UDP/53 vrij (192.168.0.159)"),
+            ],
+        ):
+            ok, bind_ip, msg = resolve_dns_bind_ip("192.168.0.159")
+        self.assertTrue(ok)
+        self.assertEqual(bind_ip, "192.168.0.159")
+        self.assertIn("192.168.0.159", msg)
+
+    def test_find_free_port_skips_occupied_ports(self):
+        with patch(
+            "toon_root.network_utils.resolve_bind_ip",
+            side_effect=[
+                (False, "0.0.0.0", "busy"),
+                (True, "0.0.0.0", "free"),
+            ],
+        ):
+            found = find_free_port(8081, "tcp", preferred_ip="192.168.0.159")
+        self.assertEqual(found, (8082, "0.0.0.0"))
+
+
+if __name__ == "__main__":
+    unittest.main()

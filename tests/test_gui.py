@@ -1,0 +1,189 @@
+import tempfile
+import tkinter as tk
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from toon_root.dns_server import LocalDNSServer
+from toon_root.gui import ToonRootGUI, run_local_self_test
+from toon_root.http_servers import ToonRootRuntime
+
+
+class GuiAndSelfTestTests(unittest.TestCase):
+    def test_run_local_self_test_in_process_routing(self):
+        dns = LocalDNSServer(
+            listen_ip="127.0.0.1",
+            target_ip="192.168.99.10",
+            upstream_dns="1.1.1.1",
+            log_fn=lambda _: None,
+            on_toon_ip_fn=lambda _: None,
+            listen_port=0,
+        )
+        runtime = ToonRootRuntime(
+            laptop_ip="192.168.99.10",
+            payload_port=8081,
+            payload_cmd="killall -9 qt-gui",
+            log_fn=lambda _: None,
+            status_fn=lambda _: None,
+            listen_ip="127.0.0.1",
+            service_center_port=0,
+        )
+
+        sent_packets: list[bytes] = []
+
+        class FakeUdpSocket:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def settimeout(self, t):
+                pass
+
+            def sendto(self, data, addr):
+                sent_packets.append(data)
+
+            def recvfrom(self, bufsize):
+                reply = dns._process_packet(sent_packets[-1], "127.0.0.1")
+                return reply, ("127.0.0.1", 53)
+
+        def fake_get(url, headers=None, timeout=2.0):
+            resp = MagicMock()
+            is_st = (headers or {}).get("X-Toon-SelfTest") == "1"
+            if ":31080/" in url:
+                code, _, body = runtime.dispatch_service_center(
+                    "GET", "/device-token-service/token", "", "127.0.0.1", is_selftest=is_st
+                )
+            else:
+                code, _, body = runtime.dispatch_payload("/payload.sh", "127.0.0.1", is_selftest=is_st)
+            resp.status_code = code
+            resp.text = body.decode("utf-8")
+            resp.json.return_value = __import__("json").loads(resp.text) if resp.text.startswith("{") else {}
+            return resp
+
+        def fake_post(url, data=None, headers=None, timeout=2.0):
+            resp = MagicMock()
+            is_st = (headers or {}).get("X-Toon-SelfTest") == "1"
+            body_str = data.decode("utf-8") if isinstance(data, bytes) else (data or "")
+            code, _, body = runtime.dispatch_service_center(
+                "POST", "/hcb_config", body_str, "127.0.0.1", is_selftest=is_st
+            )
+            resp.status_code = code
+            resp.text = body.decode("utf-8")
+            return resp
+
+        with patch("toon_root.gui.socket.socket", return_value=FakeUdpSocket()), patch(
+            "toon_root.gui.requests.get", side_effect=fake_get
+        ), patch("toon_root.gui.requests.post", side_effect=fake_post):
+            results = run_local_self_test("192.168.99.10", 53, 31080, 8081)
+
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(ok for ok, _ in results), msg=str(results))
+        self.assertFalse(runtime.upgrade_sent)
+        self.assertFalse(runtime.payload_delivered)
+
+    def test_gui_initializes_locks_step2b_and_closes_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("toon_root.gui.os.path.expanduser", return_value=tmpdir), patch(
+                "toon_root.profile_store.os.path.expanduser", return_value=tmpdir
+            ):
+                root = tk.Tk()
+                root.withdraw()
+                gui = ToonRootGUI(root)
+                try:
+                    # Stap 2B moet initieel vergrendeld zijn tot Stap 2A geverifieerd is
+                    self.assertFalse(gui._unifi_verified)
+                    self.assertEqual(str(gui.btn_unifi_provision.cget("state")), "disabled")
+                    self.assertEqual(str(gui.btn_unifi_cleanup.cget("state")), "disabled")
+
+                    # Vooraf profiel + API-key voorbereiden zonder netwerkverbinding
+                    gui.profile_var.set("Klant A")
+                    gui.unifi_url_var.set("https://192.168.50.1")
+                    gui.unifi_key_var.set("voorbereide-key-123")
+                    self.assertTrue(gui._save_current_profile(silent=True))
+                    self.assertEqual(gui.profile_store.get_api_key("Klant A"), "voorbereide-key-123")
+
+                    # Verwijderen van alleen de API-key laat profiel intact
+                    with patch("toon_root.gui.messagebox.askyesno", return_value=True):
+                        gui._delete_saved_api_key()
+                    self.assertEqual(gui.profile_store.get_api_key("Klant A"), "")
+                    self.assertEqual(gui.unifi_key_var.get(), "")
+                    self.assertIsNotNone(gui.profile_store.get_profile("Klant A"))
+
+                    # Ontgrendelen en verifiëren dat aanpassen van API-key Stap 2B weer vergrendelt
+                    gui._set_step2b_unlocked(True)
+                    self.assertEqual(str(gui.btn_unifi_provision.cget("state")), "normal")
+                    gui.unifi_key_var.set("nieuwe-key")
+                    self.assertFalse(gui._unifi_verified)
+                    self.assertEqual(str(gui.btn_unifi_provision.cget("state")), "disabled")
+
+                    # Cloud Connector modus schakelt URL/gateway/TLS-velden uit
+                    gui.conn_mode_var.set("cloud")
+                    gui._on_conn_mode_changed()
+                    self.assertEqual(gui.unifi_url_var.get(), "https://api.ui.com")
+                    self.assertEqual(str(gui.url_entry.cget("state")), "disabled")
+                    gui.conn_mode_var.set("local")
+                    gui._on_conn_mode_changed()
+                    self.assertEqual(str(gui.url_entry.cget("state")), "normal")
+
+                    # Bestaande Wi-Fi dropdown vullen en selecteren (SSID & band vergrendeld, wachtwoord optioneel)
+                    gui._set_step2b_unlocked(True)
+                    gui._populate_existing_wifi_dropdown(
+                        [{"id": "w-abc12345", "name": "Bestaand-IoT", "enabled": True, "broadcastingFrequenciesGHz": [2.4, 5.0]}]
+                    )
+                    options = list(gui.existing_wifi_combo.cget("values"))
+                    self.assertEqual(len(options), 2)
+                    gui.existing_wifi_var.set(options[1])
+                    gui._on_existing_wifi_selected()
+                    self.assertEqual(gui.ssid_var.get(), "Bestaand-IoT")
+                    self.assertEqual(gui.wifi_band_var.get(), "2.4+5")
+                    self.assertEqual(gui.psk_var.get(), "")
+                    self.assertIn("optioneel", gui.psk_label_var.get())
+                    self.assertEqual(str(gui.ssid_entry.cget("state")), "disabled")
+                    self.assertEqual(str(gui.band_combo.cget("state")), "disabled")
+                    self.assertIn("Koppel Bestaand Wi-Fi", str(gui.btn_unifi_provision.cget("text")))
+
+                    # Terug naar nieuwe Wi-Fi maakt SSID weer bewerkbaar en herstelt standaard wachtwoord
+                    gui.existing_wifi_var.set(options[0])
+                    gui._on_existing_wifi_selected()
+                    self.assertEqual(str(gui.ssid_entry.cget("state")), "normal")
+                    self.assertEqual(gui.ssid_var.get(), "Toon-Root-Lab")
+                    self.assertEqual(gui.psk_var.get(), "ToonRoot2026!")
+
+                    # Handmatige router-modus (geen UniFi) wisselt naar router-instructies
+                    gui.router_mode_var.set("manual")
+                    gui._on_router_mode_changed()
+                    self.assertTrue(gui.manual_router_container.winfo_manager())
+                    self.assertFalse(gui.unifi_container.winfo_manager())
+                    instr = gui.manual_instructions_text.get("1.0", "end-1c")
+                    self.assertIn("Primaire DNS:", instr)
+                    self.assertIn("2.4 GHz", instr)
+                    gui.router_mode_var.set("unifi")
+                    gui._on_router_mode_changed()
+                    self.assertTrue(gui.unifi_container.winfo_manager())
+
+                    gui.set_status("Test status")
+                    gui._set_status("Test status 2")
+                    gui._run_preflight_checks()
+                    # Zonder aangemaakt test-VLAN mag geen foutieve test-VLAN subnet waarschuwing verschijnen
+                    checks_txt = gui.checks_text.get("1.0", "end-1c")
+                    self.assertNotIn("valt NIET binnen test-VLAN", checks_txt)
+                    self.assertIn("Nog geen test-VLAN actief", checks_txt)
+                    # SelfTest DNS hit on 127.0.0.1 must not mark Toon DNS badge as done
+                    gui._selftest_busy = True
+                    gui._on_dns_toon_ip("127.0.0.1")
+                    root.update()
+                    self.assertEqual(gui.status_var.get(), "Test status 2")
+                    self.assertTrue(gui._live_checks["dns"].cget("text").startswith("[ ]"))
+                    gui._copy_checks()
+                    self.assertEqual(root.clipboard_get(), checks_txt)
+                finally:
+                    gui._on_close()
+
+                self.assertTrue((Path(tmpdir) / ".toon_root_settings.json").is_file())
+                self.assertTrue((Path(tmpdir) / ".toon_root_profiles.json").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,317 @@
+"""Netwerk-, gateway-, validatie- en preflight-hulpfuncties voor Windows."""
+
+from __future__ import annotations
+
+import ctypes
+import ipaddress
+import os
+import re
+import socket
+import struct
+import subprocess
+
+
+def is_valid_ipv4(value: str) -> bool:
+    """Controleer of de opgegeven string een geldig IPv4-adres is."""
+    try:
+        ipaddress.IPv4Address(value.strip())
+        return True
+    except (ipaddress.AddressValueError, AttributeError):
+        return False
+
+
+def parse_port(value: str | int, min_port: int = 1, max_port: int = 65535) -> int:
+    """Parse en valideer een TCP/UDP-poortnummer binnen [min_port, max_port]."""
+    raw = str(value).strip()
+    if not raw:
+        raise ValueError("Poortnummer mag niet leeg zijn.")
+    try:
+        port = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Ongeldig poortnummer: {value!r}") from exc
+    if not (min_port <= port <= max_port):
+        raise ValueError(f"Poortnummer moet tussen {min_port} en {max_port} liggen.")
+    return port
+
+
+def validate_subnet_cidr(cidr: str) -> tuple[ipaddress.IPv4Interface, ipaddress.IPv4Network]:
+    """Valideer een CIDR-subnet zoals '192.168.99.1/24' voor een VLAN-gateway + DHCP."""
+    raw = (cidr or "").strip()
+    if "/" not in raw:
+        raise ValueError("Subnet moet in CIDR-notatie staan, bijvoorbeeld 192.168.99.1/24.")
+    try:
+        iface = ipaddress.IPv4Interface(raw)
+    except (ipaddress.AddressValueError, ipaddress.NetmaskValueError) as exc:
+        raise ValueError(f"Ongeldig IPv4 CIDR-subnet '{raw}': {exc}") from exc
+
+    network = iface.network
+    if network.prefixlen > 29:
+        raise ValueError("Subnetmasker is te klein voor DHCP (gebruik minimaal /29, bijv. /24).")
+    if iface.ip == network.network_address or iface.ip == network.broadcast_address:
+        gateway_ip = ipaddress.IPv4Address(int(network.network_address) + 1)
+        iface = ipaddress.IPv4Interface(f"{gateway_ip}/{network.prefixlen}")
+    return iface, network
+
+
+def is_ip_in_subnet(ip: str, cidr: str) -> bool:
+    """Controleer of een IPv4-adres binnen het opgegeven CIDR-subnet valt."""
+    if not is_valid_ipv4(ip):
+        return False
+    try:
+        _, network = validate_subnet_cidr(cidr)
+        return ipaddress.IPv4Address(ip.strip()) in network
+    except ValueError:
+        return False
+
+
+def suggest_static_ip_in_subnet(cidr: str, host_offset: int = 10) -> str | None:
+    """Stel een vrij statisch host-IP voor binnen een subnet (standaard .10)."""
+    try:
+        iface, network = validate_subnet_cidr(cidr)
+    except ValueError:
+        return None
+    candidate = ipaddress.IPv4Address(int(network.network_address) + host_offset)
+    if candidate in network and candidate != iface.ip and candidate != network.broadcast_address:
+        return str(candidate)
+    for host in network.hosts():
+        if host != iface.ip:
+            return str(host)
+    return None
+
+
+def is_likely_virtual_ipv4(ip: str) -> bool:
+    """Herken APIPA (169.254.x.x) of typische Docker/WSL/Hyper-V-reeksen (172.16-31.x.x)."""
+    try:
+        addr = ipaddress.IPv4Address(ip.strip())
+    except (ipaddress.AddressValueError, AttributeError):
+        return False
+    if addr.is_link_local:
+        return True
+    first, second = addr.packed[0], addr.packed[1]
+    return first == 172 and 16 <= second <= 31
+
+
+def _ip_sort_key(addr: str, preferred_subnet: str | None = None) -> tuple[int, int, str]:
+    in_pref = 0 if (preferred_subnet and is_ip_in_subnet(addr, preferred_subnet)) else 1
+    if addr.startswith("169.254."):
+        tier = 3
+    elif is_likely_virtual_ipv4(addr):
+        tier = 2
+    elif addr.startswith(("192.168.", "10.")):
+        tier = 0
+    else:
+        tier = 1
+    return (in_pref, tier, addr)
+
+
+def get_local_ipv4_addresses(preferred_subnet: str | None = None) -> list[str]:
+    """Geef lokale niet-loopback IPv4-adressen terug, voorkeursadressen eerst."""
+    ips: set[str] = set()
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and ip != "0.0.0.0":
+                ips.add(ip)
+    except OSError:
+        pass
+
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.5)
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+        if ip and not ip.startswith("127.") and ip != "0.0.0.0":
+            ips.add(ip)
+    except OSError:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    return sorted(ips, key=lambda addr: _ip_sort_key(addr, preferred_subnet))
+
+
+def get_default_gateway_ipv4() -> str | None:
+    """Detecteer het IPv4-adres van de standaardgateway (router) onder Windows."""
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            class _MibIpForwardRow(ctypes.Structure):
+                _fields_ = [
+                    ("dwForwardDest", wintypes.DWORD),
+                    ("dwForwardMask", wintypes.DWORD),
+                    ("dwForwardPolicy", wintypes.DWORD),
+                    ("dwForwardNextHop", wintypes.DWORD),
+                    ("dwForwardIfIndex", wintypes.DWORD),
+                    ("dwForwardType", wintypes.DWORD),
+                    ("dwForwardProto", wintypes.DWORD),
+                    ("dwForwardAge", wintypes.DWORD),
+                    ("dwForwardNextHopAS", wintypes.DWORD),
+                    ("dwForwardMetric1", wintypes.DWORD),
+                    ("dwForwardMetric2", wintypes.DWORD),
+                    ("dwForwardMetric3", wintypes.DWORD),
+                    ("dwForwardMetric4", wintypes.DWORD),
+                    ("dwForwardMetric5", wintypes.DWORD),
+                ]
+
+            row = _MibIpForwardRow()
+            dest = struct.unpack("<I", socket.inet_aton("8.8.8.8"))[0]
+            rc = ctypes.windll.iphlpapi.GetBestRoute(dest, 0, ctypes.byref(row))
+            if rc == 0:
+                gw = socket.inet_ntoa(struct.pack("<I", row.dwForwardNextHop))
+                if gw and gw != "0.0.0.0" and not gw.startswith("127."):
+                    return gw
+        except Exception:
+            pass
+
+        try:
+            proc = subprocess.run(
+                ["route", "print", "-4", "0.0.0.0"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            match = re.search(
+                r"0\.0\.0\.0\s+0\.0\.0\.0\s+(\d{1,3}(?:\.\d{1,3}){3})",
+                proc.stdout or "",
+            )
+            if match and is_valid_ipv4(match.group(1)):
+                gw = match.group(1)
+                if gw != "0.0.0.0" and not gw.startswith("127."):
+                    return gw
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return None
+
+
+def is_port_free(port: int, proto: str = "tcp", host: str = "0.0.0.0") -> tuple[bool, str]:
+    """Controleer of een lokale TCP- of UDP-poort vrij is om op te binden."""
+    proto_norm = (proto or "tcp").lower()
+    if proto_norm not in ("tcp", "udp"):
+        raise ValueError(f"Onbekend protocol: {proto}")
+    if not (1 <= int(port) <= 65535):
+        return False, f"{proto_norm.upper()}/{port} ongeldig poortnummer"
+
+    sock_type = socket.SOCK_DGRAM if proto_norm == "udp" else socket.SOCK_STREAM
+    try:
+        with socket.socket(socket.AF_INET, sock_type) as sock:
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind((host, int(port)))
+        return True, f"{proto_norm.upper()}/{port} vrij ({host})"
+    except OSError as exc:
+        winerr = getattr(exc, "winerror", None)
+        if winerr == 10013:
+            reason = "toegang geweigerd — Administrator-rechten of gereserveerde poort"
+        elif winerr == 10048:
+            reason = "poort is al in gebruik door een ander proces/service"
+        else:
+            reason = str(exc)
+        return False, f"{proto_norm.upper()}/{port} op {host} geblokkeerd: {reason} ({exc})"
+
+
+def resolve_bind_ip(port: int, proto: str = "tcp", preferred_ip: str = "") -> tuple[bool, str, str]:
+    """Bepaal op welk lokaal IP een poort gebonden kan worden (0.0.0.0 of specifiek laptop-IP)."""
+    proto_norm = (proto or "tcp").lower()
+    ok_all, msg_all = is_port_free(port, proto_norm, host="0.0.0.0")
+    if ok_all:
+        return True, "0.0.0.0", f"{proto_norm.upper()}/{port} vrij op alle interfaces (0.0.0.0)"
+
+    if is_valid_ipv4(preferred_ip):
+        clean_ip = preferred_ip.strip()
+        ok_ip, msg_ip = is_port_free(port, proto_norm, host=clean_ip)
+        if ok_ip:
+            return (
+                True,
+                clean_ip,
+                f"{proto_norm.upper()}/{port} vrij op gekozen Laptop-IP {clean_ip} (0.0.0.0 bezet door andere adapter, bijv. WSL/ICS)",
+            )
+        return False, clean_ip, msg_ip
+
+    return False, "0.0.0.0", msg_all
+
+
+def resolve_dns_bind_ip(preferred_ip: str) -> tuple[bool, str, str]:
+    """Bepaal op welk lokaal IP UDP/53 gebonden kan worden (0.0.0.0 of specifiek laptop-IP)."""
+    return resolve_bind_ip(53, "udp", preferred_ip)
+
+
+def find_free_port(
+    preferred_port: int = 8081,
+    proto: str = "tcp",
+    preferred_ip: str = "",
+    max_tries: int = 100,
+) -> tuple[int, str] | None:
+    """Zoek vanaf preferred_port de eerstvolgende vrije poort + bijbehorend bind-IP."""
+    start = max(1024, min(65535, int(preferred_port)))
+    end = min(65535, start + max(1, int(max_tries)))
+    for candidate in range(start, end + 1):
+        ok, bind_ip, _ = resolve_bind_ip(candidate, proto, preferred_ip)
+        if ok:
+            return candidate, bind_ip
+    return None
+
+
+def get_port_owners(port: int, proto: str = "udp") -> list[str]:
+    """Probeer via netstat/tasklist processen te vinden die op een lokale poort luisteren."""
+    if os.name != "nt":
+        return []
+    proto_norm = (proto or "udp").lower()
+    if proto_norm not in ("tcp", "udp"):
+        return []
+    try:
+        proc = subprocess.run(
+            ["netstat", "-ano", "-p", proto_norm],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    pids: dict[str, list[str]] = {}
+    pattern = re.compile(rf"^\s*{proto_norm.upper()}\s+(\S+:{int(port)})\s+\S+(?:\s+\S+)?\s+(\d+)\s*$", re.IGNORECASE)
+    for line in (proc.stdout or "").splitlines():
+        m = pattern.match(line)
+        if m:
+            addr, pid = m.group(1), m.group(2)
+            pids.setdefault(pid, []).append(addr)
+
+    owners: list[str] = []
+    for pid, addrs in pids.items():
+        proc_name = ""
+        try:
+            tl = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            first_line = (tl.stdout or "").strip().splitlines()[0] if (tl.stdout or "").strip() else ""
+            if first_line.startswith('"'):
+                proc_name = first_line.split('","')[0].strip('"')
+        except (OSError, subprocess.SubprocessError, IndexError):
+            pass
+        label = f"{proc_name} (PID {pid})" if proc_name else f"PID {pid}"
+        owners.append(f"{', '.join(addrs)} -> {label}")
+    return owners
+
+
+def is_windows_admin() -> bool:
+    """Controleer of het huidige proces onder Windows met Administrator-rechten draait."""
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
