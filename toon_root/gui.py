@@ -1,4 +1,4 @@
-"""Stap-voor-stap begeleide Tkinter GUI voor de Toon v1 Root Assistent."""
+"""Stap-voor-stap begeleide Tkinter GUI voor de Toon 1 & 2 Root Assistent."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import webbrowser
 import requests
 
 from toon_root.dns_server import LocalDNSServer, parse_dns_query
-from toon_root.http_servers import ToonRootRuntime
+from toon_root.http_servers import PAYLOAD_BASE_URL_TOKEN, ToonRootRuntime
 from toon_root.network_utils import (
     find_free_port,
     get_default_gateway_ipv4,
@@ -46,13 +46,76 @@ from toon_root.unifi_client import (
 
 MAX_LOG_LINES = 2000
 
-DEFAULT_TEST_PAYLOAD = "killall -9 qt-gui\n"
+DEFAULT_TEST_PAYLOAD = (
+    "#!/bin/sh\n"
+    "iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null\n"
+    "echo \"We have connection\" > /qmf/www/rsrc/log\n"
+    "echo \"Do not touch the screen of your Toon\" >> /qmf/www/rsrc/log\n"
+    "/qmf/bin/bxt -d :happ_usermsg -s Notification -n CreateNotification "
+    "-a type -v task -a subType -v notify -a text -v \"Restarting your GUI\" 2>/dev/null >/dev/null\n"
+    "sleep 2\n"
+    "/qmf/bin/bxt -d :happ_usermsg -s Notification -n CreateNotification "
+    "-a type -v task -a subType -v notify -a text -v \"Please wait...\" 2>/dev/null >/dev/null\n"
+    "sleep 2\n"
+    "echo \"### Reached End Of Job ###\" >> /qmf/www/rsrc/log\n"
+    "killall -9 qt-gui\n"
+)
+
+SELF_CONTAINED_ROOT_PAYLOAD = (
+    "#!/bin/sh\n"
+    "iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null\n"
+    "/qmf/bin/bxt -d :happ_usermsg -s Notification -n CreateNotification "
+    "-a type -v task -a subType -v notify -a text -v \"Rooting your Toon - please wait\" 2>/dev/null >/dev/null\n"
+    "echo \"Rooting your Toon (self-contained)\" > /qmf/www/rsrc/log\n"
+    "echo \"Patching firewall\" >> /qmf/www/rsrc/log\n"
+    "sed -i 's/^#-A/-A/' /etc/default/iptables.conf >> /qmf/www/rsrc/log 2>&1\n"
+    "if grep -q nxt /etc/opkg/arch.conf 2>/dev/null; then\n"
+    "  echo \"Detected Toon 2 (NXT), installing dropbear from "
+    + PAYLOAD_BASE_URL_TOKEN
+    + "\" >> /qmf/www/rsrc/log\n"
+    "  curl -Nks "
+    + PAYLOAD_BASE_URL_TOKEN
+    + "/assets/dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk -o /tmp/dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk >> /qmf/www/rsrc/log 2>&1\n"
+    "  opkg install /tmp/dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk >> /qmf/www/rsrc/log 2>&1\n"
+    "  sed -i 's/root:DISABLED/root:FTR0zlZvsHEF2/' /etc/shadow\n"
+    "else\n"
+    "  echo \"Detected Toon 1 (QB2), installing dropbear from "
+    + PAYLOAD_BASE_URL_TOKEN
+    + "\" >> /qmf/www/rsrc/log\n"
+    "  curl -Nks "
+    + PAYLOAD_BASE_URL_TOKEN
+    + "/assets/dropbear_2015.71-r0_qb2.ipk -o /tmp/dropbear_2015.71-r0_qb2.ipk >> /qmf/www/rsrc/log 2>&1\n"
+    "  opkg install /tmp/dropbear_2015.71-r0_qb2.ipk >> /qmf/www/rsrc/log 2>&1\n"
+    "  sed -i 's/root:DISABLED/root:FTR0zlZvsHEF2/' /etc/passwd\n"
+    "fi\n"
+    "/etc/init.d/iptables restart >> /qmf/www/rsrc/log 2>&1\n"
+    "/etc/init.d/dropbear start >> /qmf/www/rsrc/log 2>&1\n"
+    "echo \"Fetching bundled update-rooted.sh from "
+    + PAYLOAD_BASE_URL_TOKEN
+    + "\" >> /qmf/www/rsrc/log\n"
+    "curl -Nks "
+    + PAYLOAD_BASE_URL_TOKEN
+    + "/assets/update-rooted.sh -o /root/update-rooted.sh >> /qmf/www/rsrc/log 2>&1\n"
+    "chmod +x /root/update-rooted.sh 2>/dev/null\n"
+    "sh /root/update-rooted.sh -f >> /qmf/www/rsrc/log 2>&1\n"
+    "echo \"Your Toon is rooted, username: root ; password: toon\" >> /qmf/www/rsrc/log\n"
+    "echo \"### Reached End Of Job ###\" >> /qmf/www/rsrc/log\n"
+    "killall -9 qt-gui\n"
+    "sync\n"
+)
+
 SSH_CHECK_PAYLOAD = (
     "#!/bin/sh\n"
     "# Voorbeeld: controleer of dropbear draait en schrijf een markerbestand\n"
     "ps | grep dropbear > /tmp/toon_root_check.txt\n"
     "id >> /tmp/toon_root_check.txt\n"
 )
+
+CREDITS_REPOS = [
+    ("ToonSoftwareCollective — Root-A-Toon & update-rooted", "https://github.com/ToonSoftwareCollective/Root-A-Toon"),
+    ("timkoers/Root-A-Toon (payload, IPK packages & basisflow)", "https://github.com/timkoers/Root-A-Toon"),
+    ("ToonSoftwareCollective/Root-A-Toon-USB-Stick (activatie- & logflow)", "https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick"),
+]
 
 
 def run_local_self_test(
@@ -147,7 +210,7 @@ class ToonRootGUI:
 
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Toon v1 Root Assistent (Windows + UniFi Router / Cloud)")
+        self.root.title("Toon 1 & 2 Root Assistent (Windows + UniFi Router / Cloud)")
         self.root.geometry("1060x880")
         self.root.minsize(920, 760)
 
@@ -168,6 +231,9 @@ class ToonRootGUI:
         self._console_map: dict[str, str] = {}
         self._existing_wifi_map: dict[str, dict] = {}
         self._detected_gateway: str | None = get_default_gateway_ipv4()
+        self._detected_toon_ip: str = ""
+        self._log_poll_stop: threading.Event | None = None
+        self._log_poll_thread: threading.Thread | None = None
 
         self._step_badges: dict[str, tk.Label] = {}
         self._live_checks: dict[str, tk.Label] = {}
@@ -408,6 +474,8 @@ class ToonRootGUI:
             font=("Segoe UI", 10, "bold"),
             anchor="w",
         ).pack(side="left", fill="x", expand=True)
+
+        ttk.Button(top_status, text="Credits", command=self._show_credits).pack(side="right", padx=(8, 0))
 
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=12, pady=(4, 10))
@@ -999,6 +1067,7 @@ class ToonRootGUI:
             ("service_center", "[ ] 2. Service Center contact (:31080 token / Boxtalk)"),
             ("upgrade", "[ ] 3. GetUpgrade injectie verstuurd naar Toon"),
             ("payload", "[ ] 4. Payload opgehaald door Toon"),
+            ("toon_log", "[ ] 5. Toon voortgang (/rsrc/log) & SSH gereed"),
         ]
         for key, text in live_items:
             lbl = tk.Label(
@@ -1013,26 +1082,57 @@ class ToonRootGUI:
             lbl.pack(fill="x", pady=1)
             self._live_checks[key] = lbl
 
+        ssh_row = ttk.Frame(live_box, style="Card.TFrame")
+        ssh_row.pack(fill="x", pady=(6, 0))
+        self.toon_ssh_var = tk.StringVar(value="Toon IP / SSH: wacht op Toon-contact...")
+        ttk.Label(ssh_row, textvariable=self.toon_ssh_var, style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(
+            side="left", fill="x", expand=True
+        )
+        self.btn_copy_ssh = ttk.Button(
+            ssh_row,
+            text="Kopieer SSH-commando",
+            command=self._copy_ssh_command,
+            state="disabled",
+        )
+        self.btn_copy_ssh.pack(side="right", padx=(6, 0))
+        ttk.Button(
+            ssh_row,
+            text="Activatie & Recovery Hulp",
+            command=self._show_activation_recovery_help,
+        ).pack(side="right")
+
         payload_box = ttk.LabelFrame(
             tab,
-            text="Payload Commando / Script (wordt als root op de Toon uitgevoerd bij GetUpgrade)",
+            text="Payload Commando / Script (wordt als root op de Toon 1/2 uitgevoerd bij GetUpgrade)",
             padding=10,
         )
         payload_box.pack(fill="both", expand=True)
 
         p_btns = ttk.Frame(payload_box, style="Card.TFrame")
         p_btns.pack(fill="x", pady=(0, 6))
-        ttk.Button(p_btns, text="Laad Payload-bestand...", command=self._load_payload_file).pack(side="left")
-        ttk.Button(p_btns, text="Test-payload (kill qt-gui)", command=self._set_test_payload).pack(
-            side="left", padx=6
-        )
-        ttk.Button(p_btns, text="Diagnose-payload (ps/id check)", command=self._set_diag_payload).pack(
-            side="left"
+        ttk.Button(
+            p_btns,
+            text="Root-payload (Toon 1 & 2, zelfvoorzienend)",
+            command=self._set_root_payload,
+            style="Primary.TButton",
+        ).pack(side="left")
+        ttk.Button(
+            p_btns,
+            text="Test-payload (scherm + herstart GUI)",
+            command=self._set_test_payload,
+        ).pack(side="left", padx=6)
+        ttk.Button(
+            p_btns,
+            text="Diagnose-payload (ps/id check)",
+            command=self._set_diag_payload,
+        ).pack(side="left")
+        ttk.Button(p_btns, text="Laad Payload-bestand...", command=self._load_payload_file).pack(
+            side="left", padx=(6, 0)
         )
 
         ttk.Label(
             payload_box,
-            text="Let op: test bij twijfel eerst met 'killall -9 qt-gui' (visueel bewijs op Toon-scherm zonder blijvende wijziging).",
+            text="Tip: test bij twijfel eerst met 'Test-payload' (toon-melding + GUI-herstart), en kies daarna 'Root-payload (Toon 1 & 2, zelfvoorzienend)' (dropbear SSH + update-rooted.sh lokaal via deze laptop).",
             foreground="#92400e",
             background="#ffffff",
             font=("Segoe UI", 9, "bold"),
@@ -1424,10 +1524,10 @@ class ToonRootGUI:
                 "Zo voorkom je dat andere apparaten in huis last hebben van de aangepaste DNS-instelling, "
                 "en kun je dat test-Wi-Fi na het rooten in één keer weer verwijderen.\n\n",
             ),
-            ("heading", "1. Wi-Fi vereisten voor Toon v1\n"),
+            ("heading", "1. Wi-Fi vereisten voor Toon 1 & Toon 2\n"),
             (
                 "normal",
-                "• Frequentie: verplicht 2.4 GHz (Toon v1 ondersteunt géén 5 GHz). Zet eventuele 'Band Steering' op deze SSID uit.\n"
+                "• Frequentie: kies bij voorkeur 2.4 GHz (verplicht voor Toon 1; Toon 2 werkt op 2.4 GHz en 5 GHz). Zet eventuele 'Band Steering' op deze SSID uit.\n"
                 "• Beveiliging: WPA2-Personal (PSK / AES). Gebruik geen WPA3-only.\n"
                 "• Voorbeeldnaam: ",
             ),
@@ -1454,7 +1554,15 @@ class ToonRootGUI:
             ("code", f"{laptop_ip}"),
             ("normal", " mag bereiken:\n  "),
             ("code", f"UDP/53 (DNS)  |  TCP/31080 (Service Center)  |  TCP/{pl_port} (Payload)\n\n"),
-            ("heading", "4. Afronden & Opruimen na het rooten\n"),
+            ("heading", "4. Activatie, Toon 2 Recovery & al-geactiveerde Toons\n"),
+            (
+                "normal",
+                "• Niet-geactiveerde Toon (activatiewizard): vul een willekeurige 10-teken code in -> accepteer lege instellingen -> "
+                "wacht 10 sec en haal de stroom eraf (herstart) -> klik daarna op Klaar/Finish -> ga naar Instellingen -> Software.\n"
+                "• Toon 2 op firmware 5.xx.100 zonder reactie: voer factory recovery terug naar 4.9.x uit (houd resetknop onderaan scherm ingedrukt tijdens opstarten, tik op scherm en blijf resetknop vasthouden tot herstart).\n"
+                "• Al-geactiveerde Toon: als er wél DNS binnenkomt maar geen verkeer op :31080, blokkeer dan tijdelijk TCP/443 (VPN) en TCP/8883 (MQTT) voor de Toon op je router tot GetUpgrade geweest is (haal die blokkade wel weer weg als update-rooted.sh extra mods van internet moet halen).\n\n",
+            ),
+            ("heading", "5. Afronden & Opruimen na het rooten\n"),
             (
                 "normal",
                 "• Verwijder het tijdelijke test-Wi-Fi weer (of zet je gewone DHCP DNS-server weer terug op automatisch / "
@@ -1547,10 +1655,15 @@ class ToonRootGUI:
         lbl.configure(text=f"{prefix} {text}", fg=color, font=font)
 
     def _reset_live_checks(self) -> None:
+        self._stop_toon_log_polling()
+        self._detected_toon_ip = ""
         self._set_live_check("dns", False, "1. DNS-verzoek feed.hae.int ontvangen (wacht op Toon...)")
         self._set_live_check("service_center", False, "2. Service Center contact (:31080 token / Boxtalk)")
         self._set_live_check("upgrade", False, "3. GetUpgrade injectie verstuurd naar Toon")
         self._set_live_check("payload", False, "4. Payload opgehaald door Toon")
+        self._set_live_check("toon_log", False, "5. Toon voortgang (/rsrc/log) & SSH gereed")
+        self.toon_ssh_var.set("Toon IP / SSH: wacht op Toon-contact...")
+        self.btn_copy_ssh.configure(state="disabled")
         self._set_step_state("toon_contact", "pending")
         self._set_step_state("payload", "pending")
 
@@ -1805,15 +1918,125 @@ class ToonRootGUI:
         self.payload_editor.insert("1.0", content)
         self._append_log(f"Payload geladen uit {path}")
 
+    def _set_root_payload(self) -> None:
+        self.payload_editor.delete("1.0", "end")
+        self.payload_editor.insert("1.0", SELF_CONTAINED_ROOT_PAYLOAD)
+        self._append_log(
+            "Zelfvoorzienende Root-payload (Toon 1 & 2) ingesteld — gebruikt lokaal gebundelde dropbear IPK's & update-rooted.sh."
+        )
+
     def _set_test_payload(self) -> None:
         self.payload_editor.delete("1.0", "end")
         self.payload_editor.insert("1.0", DEFAULT_TEST_PAYLOAD)
-        self._append_log("Test-payload ingesteld: killall -9 qt-gui")
+        self._append_log("Test-payload ingesteld (Toon-schermmelding + killall -9 qt-gui)")
 
     def _set_diag_payload(self) -> None:
         self.payload_editor.delete("1.0", "end")
         self.payload_editor.insert("1.0", SSH_CHECK_PAYLOAD)
         self._append_log("Diagnose-payload ingesteld (ps/id naar /tmp/toon_root_check.txt)")
+
+    def _copy_ssh_command(self) -> None:
+        if not self._detected_toon_ip:
+            return
+        cmd = f"ssh root@{self._detected_toon_ip}"
+        self.root.clipboard_clear()
+        self.root.clipboard_append(cmd)
+        self.set_status(f"SSH-commando gekopieerd: {cmd} (wachtwoord: toon)")
+
+    def _show_activation_recovery_help(self) -> None:
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Toon 1 & 2 Activatie / Recovery Stappen")
+        dlg.geometry("700x520")
+        dlg.transient(self.root)
+
+        txt = scrolledtext.ScrolledText(
+            dlg,
+            wrap="word",
+            bg="#ffffff",
+            fg="#0f172a",
+            font=("Segoe UI", 10),
+            padx=12,
+            pady=10,
+        )
+        txt.pack(fill="both", expand=True, padx=10, pady=(10, 6))
+        help_body = (
+            "1. Al-geactiveerde Toon (Toon 1 of Toon 2)\n"
+            "• Verbind Toon met de test-Wi-Fi (of herstart Toon via Instellingen -> Software -> Herstart).\n"
+            "• Ga op de Toon naar: Menu -> Instellingen -> Software.\n"
+            "• Komen er wél DNS-queries binnen op feed.hae.int maar géén verkeer op poort 31080?\n"
+            "  Blokkeer dan tijdelijk TCP/443 en TCP/8883 voor de Toon op je router totdat GetUpgrade is verstuurd.\n\n"
+            "2. Niet-geactiveerde Toon (Activatiewizard / Installatie Wizard)\n"
+            "• Verbind de Toon met het test-Wi-Fi en wacht tot de knop 'Activeren' actief wordt.\n"
+            "• Tik op Activeren en vul een willekeurige 10-teken activatiecode in (bijv. 1234567890).\n"
+            "  Mislukt het de eerste keer? Probeer opnieuw totdat het lege-instellingen scherm verschijnt.\n"
+            "• Accepteer de lege instellingen.\n"
+            "• Wacht 10 seconden en haal de stroom van de Toon (of herstart).\n"
+            "• Na herstart: tik rechtsboven op 'Klaar' / 'Finish' (of kies Installeren -> Welkom -> Klaar / X).\n"
+            "• Ga daarna naar Instellingen -> Software om stap 3 (GetUpgrade + Payload) te starten.\n\n"
+            "3. Toon 2 op firmware 5.xx.100 (AWS IoT testgroep) reageert niet\n"
+            "• Voer de factory recovery terug naar firmware 4.9.x uit:\n"
+            "  1) Houd de resetknop onderaan het Toon 2-scherm ingedrukt terwijl je de Toon herstart.\n"
+            "  2) Houd vast tot het recovery-scherm verschijnt, tik op het scherm om recovery te starten.\n"
+            "  3) BLIJF de resetknop vasthouden tot de melding verschijnt dat Toon over 3 seconden herstart.\n"
+            "  4) Laat daarna pas los — de Toon staat nu op 4.9.x en kan met deze tool worden geactiveerd & geroot.\n\n"
+            "4. Na het rooten (SSH)\n"
+            "• Gebruikersnaam: root  |  Wachtwoord: toon\n"
+        )
+        txt.insert("1.0", help_body)
+        txt.configure(state="disabled")
+
+        btns = ttk.Frame(dlg, padding=10)
+        btns.pack(fill="x")
+        ttk.Button(
+            btns,
+            text="Kopieer uitleg",
+            command=lambda: (
+                self.root.clipboard_clear(),
+                self.root.clipboard_append(help_body),
+                self.set_status("Activatie/recovery uitleg gekopieerd."),
+            ),
+        ).pack(side="left")
+        ttk.Button(btns, text="Sluiten", command=dlg.destroy, style="Primary.TButton").pack(side="right")
+
+    def _show_credits(self) -> None:
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Credits & Bronnen")
+        dlg.geometry("680x360")
+        dlg.transient(self.root)
+
+        wrap = ttk.Frame(dlg, padding=14)
+        wrap.pack(fill="both", expand=True)
+
+        ttk.Label(
+            wrap,
+            text="Toon 1 & 2 Root Assistent is geïnspireerd op en gebruikt componenten/pakketten uit de volgende community-projecten:",
+            wraplength=630,
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 10))
+
+        for title, url in CREDITS_REPOS:
+            card = ttk.LabelFrame(wrap, text=title, padding=8)
+            card.pack(fill="x", pady=4)
+            ttk.Label(card, text=url, style="Card.TLabel", font=("Consolas", 9)).pack(side="left", fill="x", expand=True)
+            ttk.Button(
+                card,
+                text="Kopieer URL",
+                command=lambda u=url: (
+                    self.root.clipboard_clear(),
+                    self.root.clipboard_append(u),
+                    self.set_status(f"Gekopieerd: {u}"),
+                ),
+            ).pack(side="right", padx=(6, 0))
+            ttk.Button(card, text="Open", command=lambda u=url: webbrowser.open(u)).pack(side="right")
+
+        ttk.Label(
+            wrap,
+            text="Gebundelde assets in toon_root/assets/: dropbear (qb2 & cortexa9hf-vfp-neon) en update-rooted.sh van ToonSoftwareCollective.",
+            wraplength=630,
+            foreground="#475569",
+        ).pack(anchor="w", pady=(10, 8))
+
+        ttk.Button(wrap, text="Sluiten", command=dlg.destroy, style="Primary.TButton").pack(anchor="e")
 
     def _selected_console_id(self) -> str | None:
         if self.conn_mode_var.get() != "cloud":
@@ -2457,14 +2680,72 @@ class ToonRootGUI:
                 )
                 self._set_step_state("toon_contact", "done")
             elif event_name == "payload_delivered":
+                self._detected_toon_ip = detail
                 self._set_live_check(
                     "payload",
                     True,
                     f"4. Payload opgehaald door Toon ({detail})!",
                 )
+                self.toon_ssh_var.set(f"Toon IP: {detail}  |  SSH: ssh root@{detail}  (wachtwoord: toon)")
+                self.btn_copy_ssh.configure(state="normal")
                 self._set_step_state("payload", "done")
+                self._start_toon_log_polling(detail)
+            elif event_name == "asset_delivered":
+                self._set_step_state("payload", "active")
 
         self._safe_ui(_update)
+
+    def _stop_toon_log_polling(self) -> None:
+        if self._log_poll_stop is not None:
+            self._log_poll_stop.set()
+            self._log_poll_stop = None
+        self._log_poll_thread = None
+
+    def _start_toon_log_polling(self, toon_ip: str) -> None:
+        if not is_valid_ipv4(toon_ip) or self._is_closing:
+            return
+        self._stop_toon_log_polling()
+        stop_evt = threading.Event()
+        self._log_poll_stop = stop_evt
+
+        def _poll() -> None:
+            seen_lines: list[str] = []
+            url = f"http://{toon_ip}/rsrc/log"
+            self._append_log(f"Start live polling van Toon root-log op {url} ...")
+            for _ in range(90):
+                if stop_evt.is_set() or self._is_closing:
+                    return
+                try:
+                    resp = requests.get(url, timeout=1.5)
+                    if resp.status_code == 200 and resp.text:
+                        lines = [ln for ln in resp.text.splitlines() if ln.strip()]
+                        if len(lines) < len(seen_lines):
+                            seen_lines = []
+                        new_lines = lines[len(seen_lines) :]
+                        for ln in new_lines:
+                            self._append_log(f"[TOON /rsrc/log] {ln}")
+                        seen_lines = lines
+                        joined = resp.text
+                        if "Finished fixing files" in joined or "### Reached End Of Job ###" in joined:
+                            def _done_ui() -> None:
+                                self._set_live_check(
+                                    "toon_log",
+                                    True,
+                                    f"5. Toon afgerond! SSH: ssh root@{toon_ip} (wachtwoord: toon)",
+                                )
+                                self.set_status(
+                                    f"Toon root-script afgerond! Verbind via ssh root@{toon_ip} (wachtwoord: toon)."
+                                )
+
+                            self._safe_ui(_done_ui)
+                            return
+                except Exception:
+                    pass
+                stop_evt.wait(1.5)
+
+        thr = threading.Thread(target=_poll, name="ToonLogPoller", daemon=True)
+        self._log_poll_thread = thr
+        thr.start()
 
     def _on_dns_toon_ip(self, client_ip: str) -> None:
         if self._selftest_busy and client_ip == "127.0.0.1":
@@ -2472,6 +2753,10 @@ class ToonRootGUI:
         self._append_log(f"Gedetecteerd Toon/client IP via DNS: {client_ip}")
 
         def _update() -> None:
+            if not self._detected_toon_ip and is_valid_ipv4(client_ip):
+                self._detected_toon_ip = client_ip
+                self.toon_ssh_var.set(f"Toon IP: {client_ip}  |  SSH na root: ssh root@{client_ip} (wachtwoord: toon)")
+                self.btn_copy_ssh.configure(state="normal")
             self._set_live_check(
                 "dns",
                 True,
@@ -2635,6 +2920,7 @@ class ToonRootGUI:
         threading.Thread(target=_runner, name="LocalSelfTest", daemon=True).start()
 
     def stop_services(self) -> None:
+        self._stop_toon_log_polling()
         if self.dns_server is not None:
             self.dns_server.stop()
             self.dns_server = None

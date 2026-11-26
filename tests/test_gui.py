@@ -5,8 +5,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from toon_root.dns_server import LocalDNSServer
-from toon_root.gui import ToonRootGUI, run_local_self_test
-from toon_root.http_servers import ToonRootRuntime
+from toon_root.gui import CREDITS_REPOS, SELF_CONTAINED_ROOT_PAYLOAD, ToonRootGUI, run_local_self_test
+from toon_root.http_servers import PAYLOAD_BASE_URL_TOKEN, ToonRootRuntime
 
 
 class GuiAndSelfTestTests(unittest.TestCase):
@@ -170,12 +170,35 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     checks_txt = gui.checks_text.get("1.0", "end-1c")
                     self.assertNotIn("valt NIET binnen test-VLAN", checks_txt)
                     self.assertIn("Nog geen test-VLAN actief", checks_txt)
+                    # Root-payload preset en Credits zijn aanwezig voor Toon 1 & Toon 2
+                    gui._set_root_payload()
+                    root_txt = gui.payload_editor.get("1.0", "end-1c")
+                    self.assertIn("dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk", root_txt)
+                    self.assertIn("dropbear_2015.71-r0_qb2.ipk", root_txt)
+                    self.assertIn(f"{PAYLOAD_BASE_URL_TOKEN}/assets/update-rooted.sh", root_txt)
+                    self.assertIn("https://github.com/timkoers/Root-A-Toon", dict(CREDITS_REPOS).values())
+                    self.assertIn(
+                        "https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick",
+                        dict(CREDITS_REPOS).values(),
+                    )
+                    gui._set_test_payload()
+                    self.assertIn("killall -9 qt-gui", gui.payload_editor.get("1.0", "end-1c"))
+
                     # SelfTest DNS hit on 127.0.0.1 must not mark Toon DNS badge as done
                     gui._selftest_busy = True
                     gui._on_dns_toon_ip("127.0.0.1")
                     root.update()
                     self.assertEqual(gui.status_var.get(), "Test status 2")
                     self.assertTrue(gui._live_checks["dns"].cget("text").startswith("[ ]"))
+
+                    # Echt Toon-IP via DNS zet SSH-commando klaar en kopieer-knop actief
+                    gui._selftest_busy = False
+                    gui._on_dns_toon_ip("192.168.99.55")
+                    root.update()
+                    self.assertEqual(gui._detected_toon_ip, "192.168.99.55")
+                    self.assertIn("ssh root@192.168.99.55", gui.toon_ssh_var.get())
+                    self.assertEqual(str(gui.btn_copy_ssh.cget("state")), "normal")
+
                     gui._copy_checks()
                     self.assertEqual(root.clipboard_get(), checks_txt)
                 finally:

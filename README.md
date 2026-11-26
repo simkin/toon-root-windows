@@ -1,6 +1,6 @@
-# Toon v1 Root Assistent (Windows)
+# Toon 1 & 2 Root Assistent (Windows)
 
-Een Nederlandstalige Windows-GUI en lokale DNS/HTTP-servertool om een **Eneco Toon v1** te rooten via DNS-hijacking (`feed.hae.int`), inclusief automatische **UniFi Network** (lokaal én Cloud Connector) of **handmatige niet-UniFi router**-ondersteuning.
+Een Nederlandstalige Windows-GUI en **zelfvoorzienende** lokale DNS/HTTP-servertool om zowel een **Eneco Toon 1 (`qb2`)** als **Toon 2 (`nxt`)** te activeren en te rooten (firmware `4.9.x recovery`, `5.x` en `6.x`), inclusief automatische **UniFi Network** (lokaal én Cloud Connector) of **handmatige niet-UniFi router**-ondersteuning.
 
 > [!WARNING]
 > Gebruik dit hulpmiddel uitsluitend op je eigen netwerk en je eigen Toon-apparaat. Het aanpassen van DNS, VLAN's, Wi-Fi-profielen en firmware gebeurt op eigen risico.
@@ -9,13 +9,22 @@ Een Nederlandstalige Windows-GUI en lokale DNS/HTTP-servertool om een **Eneco To
 
 ## Functionaliteit
 
-- **Volledige lokale Toon v1 root-infrastructuur in Python (geen externe DNS-library nodig):**
+- **Zelfvoorzienende Toon 1 & Toon 2 root-infrastructuur in Python (geen externe DNS-library of Raspberry Pi nodig):**
   - **Lokale UDP DNS-server (`LocalDNSServer`)** op poort `53`:
     - Onderschept `feed.hae.int` en verwijst naar het gekozen laptop-IP.
     - Blokkeert `iot.eu-west-1.amazonaws.com` en `iot.amazonaws.com` (`0.0.0.0`).
     - Stuurt overige DNS-verzoeken door naar een upstream DNS-server (standaard `1.1.1.1`).
-  - **Service Center HTTP-server** op poort `31080` (simuleert het Boxtalk / Activatie- / Update-protocol met `feed.hae.int`).
-  - **Payload HTTP-server** (standaard poort `8081`, met **automatische selectie van een vrije poort** als `8081` bezet is — de gekozen poort wordt automatisch in het payload-script en de activatierespons verwerkt).
+  - **Service Center HTTP-server** op poort `31080` (emuleert JWT-tokens, `getInformationForActivationCode`, `RegisterQuby`, `CheckFirmwareUpdate` en `GetUpgrade`-injectie).
+  - **Payload & Asset HTTP-server** (standaard poort `8081`, met **automatische selectie van een vrije poort** als `8081` bezet is):
+    - Serveert het gekozen payload-script op `/payload.sh` met automatische **CRLF → Unix LF-normalisatie** (zodat BusyBox `sh` nooit struikelt over Windows-regeleindes) en vult automatisch het actieve laptop-IP + de gekozen payload-poort in (`__PAYLOAD_BASE_URL__`).
+    - Bundelt en host lokaal in [toon_root/assets/](toon_root/assets/):
+      - `dropbear_2015.71-r0_qb2.ipk` (SSH-server voor **Toon 1**)
+      - `dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk` (SSH-server voor **Toon 2**)
+      - `update-rooted.sh` (`ToonSoftwareCollective`, draait met `-f` voor lokale/configuratiefixes)
+    - Daardoor krijgt je Toon direct SSH-toegang (`root` / wachtwoord `toon`) vanaf je eigen laptop, ook zonder dat je een apart Linux/Pi-accesspoint hoeft op te zetten. *(Optionele ToonStore/mod-downloads vanuit `update-rooted.sh -f` gebruiken internet als dat op het test-Wi-Fi aanwezig is.)*
+- **Live voortgang, `/rsrc/log`-polling & SSH-hand-off:**
+  - In **Tab 3 (`3. Payload & Uitvoering`)** staan kant-en-klare presets (**Root-payload Toon 1 & 2 (zelfvoorzienend)**, **Test-payload (schermmelding + GUI herstart)**, **Diagnose-payload** en **Laad Payload-bestand...**).
+  - Zodra de Toon de payload ophaalt, pollt de GUI automatisch `http://<Toon-IP>/rsrc/log`, streamt alle regels naar **Live Logs**, en geeft het directe **`ssh root@<Toon-IP>`** commando (wachtwoord `toon`) met kopieerknop.
 - **Twee router-werkmodi in de GUI:**
   1. **UniFi Router (Integration API v1):**
      - Ondersteuning voor **lokale UniFi OS-consoles** én **UniFi Cloud Connector** (`api.ui.com`).
@@ -28,7 +37,7 @@ Een Nederlandstalige Windows-GUI en lokale DNS/HTTP-servertool om een **Eneco To
   - Automatische detectie van actief laptop-IPv4, standaardgateway en virtuele adapters.
   - Slimme `UDP/53`-poortresolutie: als Windows ICS (`SharedAccess`) of een andere service op `0.0.0.0:53` zit, wordt waar mogelijk specifiek op het gekozen laptop-IPv4 gebonden in plaats van direct te blokkeren.
   - Knoppen voor **Administrator-herstart**, **Poort 53-diagnose** (`get_port_owners`), **Windows Firewall-regel** toevoegen en kopiëren van alle meldingen/commando's.
-  - **Lokale zelftest** die zowel DNS als Service Center (`31080`) en de actieve Payload-poort end-to-end test vóór je de Toon verbindt.
+  - **Lokale zelftest** die DNS, Service Center (`31080`) en de actieve Payload-poort end-to-end test vóór je de Toon verbindt.
 
 ---
 
@@ -39,7 +48,9 @@ Een Nederlandstalige Windows-GUI en lokale DNS/HTTP-servertool om een **Eneco To
 - **Python-dependencies** (zie [requirements.txt](requirements.txt)):
   - `requests>=2.31.0`
   - `urllib3>=2.0.0`
-- **Netwerk:** Een laptop in hetzelfde netwerk / test-VLAN als het (tijdelijke) Wi-Fi-netwerk waarmee de Toon v1 wordt verbonden, en de lokale Toon-payloadbestanden (`dropbear`, `sftp-server`, `uImage`, etc. — niet meegeleverd in deze repo) op het moment van flashen/rooten.
+- **Netwerk & Wi-Fi:**
+  - Laptop in hetzelfde netwerk / test-VLAN als het (tijdelijke) Wi-Fi-netwerk waarmee de Toon wordt verbonden.
+  - **2.4 GHz WPA2-Personal** aanbevolen (verplicht voor Toon 1; Toon 2 ondersteunt zowel 2.4 GHz als 5 GHz). Schakel eventuele *Client/AP-isolatie* uit.
 
 ---
 
@@ -93,7 +104,7 @@ python -B toon_root_windows.py --check
 De applicatie leidt je via 4 tabbladen en een 6-stappenvoortgangsbalk door het proces:
 
 1. **Tab 1 — `1. Preflight & Laptop-IP`**
-   - Kies het IPv4-adres van je laptop (bij voorkeur het vaste/LAN-adres dat bereikbaar is vanuit het Toon-Wi-Fi-netwerk).
+   - Kies het IPv4-adres van je laptop (bij voorkeur het adres dat bereikbaar is vanuit het Toon-Wi-Fi-netwerk).
    - Controleer Administrator-status, Poort `53`, Firewall en poort `31080` + Payload-poort.
    - Gebruik indien nodig de ingebouwde herstelknoppen (Administrator-herstart, Poort 53-diagnose, Firewall-regel).
 
@@ -103,25 +114,30 @@ De applicatie leidt je via 4 tabbladen en een 6-stappenvoortgangsbalk door het p
    - Bij andere routers: volg de getoonde instructies om op je router (tijdelijk) Wi-Fi + DHCP-DNS naar `<laptop-IP>` in te stellen.
 
 3. **Tab 3 — `3. Payload & Uitvoering`**
-   - Kies je payload-map en controleer de Service Center- (`31080`) en Payload-poort (`8081` of automatisch vrijgekozen poort).
-   - Start de lokale **DNS + Payload servers**, voer desgewenst de **Lokale zelftest** uit en monitor binnenkomende verzoeken.
-   - Na afloop kun je via de cleanup-actie tijdelijke UniFi-resources verwijderen of het aangepaste Wi-Fi-netwerk weer herstellen.
+   - Klik op **Start DNS + 31080/Payload** en eventueel op **Zelftest Servers**.
+   - Laat voor een eerste test **Test-payload (scherm + herstart GUI)** staan, of klik direct op **Root-payload (Toon 1 & 2, zelfvoorzienend)** (of laad een eigen `.sh`-script via **Laad Payload-bestand...**).
+   - **Niet-geactiveerde Toon?** Doorloop de activatiewizard met een willekeurige 10-teken activatiecode → accepteer lege instellingen → **wacht 10 seconden en haal de stroom eraf** → klik na herstart op *Klaar*/*Finish* → ga daarna naar **Instellingen → Software**.
+   - **Geactiveerde Toon?** Ga op de Toon naar **Instellingen → Software** (of herstart eerst de Toon) en wacht tot `GetUpgrade` en `/payload.sh` zijn afgehandeld.
+   - Volg de live `/rsrc/log`-voortgang en verbind na afloop via **`ssh root@<Toon-IP>`** (wachtwoord: `toon`).
+   - Ruim via **Stop Servers & Ruim Test-VLAN/Wi-Fi Op** eventuele tijdelijke UniFi-aanpassingen weer op.
 
 4. **Tab 4 — `4. Live Logs`**
-   - Volg alle DNS-queries, HTTP Boxtalk/payload-requests en eventuele foutmeldingen realtime (kopieerbaar naar het klembord).
+   - Volg alle DNS-queries, HTTP Boxtalk/payload-requests, `/rsrc/log`-regels en eventuele foutmeldingen realtime (kopieerbaar naar het klembord).
 
 ---
 
 ## Veelvoorkomende problemen (Troubleshooting)
 
+- **Toon 2 op firmware `5.xx.100` (AWS IoT testgroep) of Toon reageert niet op `:31080`:**
+  - Voor **Toon 2**: voer de factory recovery terug naar firmware `4.9.x` uit (houd de resetknop onderaan het scherm ingedrukt tijdens het opstarten, tik op het scherm zodra recovery verschijnt en blijf de resetknop vasthouden totdat hij over 3 seconden opnieuw opstart).
+  - Voor **al-geactiveerde Toons**: komt er wél DNS op `feed.hae.int` binnen maar blijft `:31080` stil? Blokkeer dan tijdelijk `TCP/443` (OpenVPN) en `TCP/8883` (MQTT) voor de Toon op je router tot `GetUpgrade` verstuurd is (en hef die blokkade weer op voor internettoegang van `update-rooted.sh`).
 - **Poort 53 (`UDP/53`) bezet of toegang geweigerd:**
   - Start de app via `start_toon_root.bat` of vanuit een Administrator-terminal.
-  - Controleer via de knop **Poort 53 Diagnose** of Windows Internet Connection Sharing (`SharedAccess`), WSL2 / Hyper-V DNS of een andere lokale DNS-service actief is.
-  - De applicatie probeert automatisch specifiek aan het gekozen laptop-IPv4 te binden als `0.0.0.0:53` bezet is; zo niet, dan toont de diagnose welke service/PID de poort vasthoudt.
+  - Controleer via **Poort 53 Diagnose** of Windows Internet Connection Sharing (`SharedAccess`), WSL2 / Hyper-V DNS of een andere lokale DNS-service actief is.
 - **Payload-poort (`8081`) bezet:**
-  - In tabblad 3 (of via de automatische poortselectie) kiest de tool automatisch een vrije poort en past die toe op zowel de Payload HTTP-server als het gegenereerde download-script.
+  - De tool kiest automatisch een vrije poort en verwerkt die direct in zowel de injectie als `__PAYLOAD_BASE_URL__` in het payload-script.
 - **Toon kan de laptop niet bereiken vanaf Wi-Fi:**
-  - Controleer of **Windows Firewall** verkeer toestaat op `UDP/53`, `TCP/31080` en de gekozen Payload-poort voor je huidige netwerkprofiel (Privé/Openbaar), en controleer of Client Isolation / Guest Policy uitstaat op het gebruikte Wi-Fi-netwerk.
+  - Controleer of **Windows Firewall** verkeer toestaat op `UDP/53`, `TCP/31080` en de gekozen Payload-poort, en zet *Client Isolation* / *Guest Policy* op het gebruikte Wi-Fi-netwerk uit.
 - **Opgeslagen UniFi-profielen verwijderen:**
   - Profielen en instellingen worden lokaal buiten de repository opgeslagen in je gebruikersmap:
     - `%USERPROFILE%\.toon_root_profiles.json` (API-keys versleuteld met Windows DPAPI)
@@ -138,9 +154,13 @@ toon-root/
 ├── requirements.txt            # Python-dependencies (requests, urllib3)
 ├── toon_root/
 │   ├── __init__.py             # Publieke package-exports
+│   ├── assets/                 # Lokaal gebundelde Toon 1 & 2 packages/scripts
+│   │   ├── dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk  # SSH voor Toon 2 (nxt)
+│   │   ├── dropbear_2015.71-r0_qb2.ipk                  # SSH voor Toon 1 (qb2)
+│   │   └── update-rooted.sh                             # TSC post-root fixes (-f)
 │   ├── dns_server.py           # Pure-Python RFC 1035 UDP DNS-server
 │   ├── gui.py                  # Tkinter GUI (4 tabbladen, high-contrast clam-thema)
-│   ├── http_servers.py         # Service Center (31080) & Payload HTTP-server
+│   ├── http_servers.py         # Service Center (31080) & Payload/Asset HTTP-server
 │   ├── network_utils.py        # IPv4, gateway, poortchecks, UDP/53 bind-resolutie, admin-check
 │   ├── profile_store.py        # Site-profielen met Windows DPAPI-versleuteling
 │   ├── protocol.py             # Toon Boxtalk XML-parser, responses & JWT-helpers
@@ -159,8 +179,21 @@ toon-root/
 
 ## Tests draaien
 
-Alle 34 unit tests gebruiken Python's ingebouwde `unittest`-module (geen `pytest` nodig):
+Alle unit tests gebruiken Python's ingebouwde `unittest`-module (geen `pytest` nodig):
 
 ```powershell
 python -B -m unittest discover -s tests -v
 ```
+
+---
+
+## Credits & Bronnen
+
+Deze Windows-tool bouwt voort op onderzoek, scripts, activatiemethodes en root-pakketten uit de Toon-community:
+
+- **timkoers/Root-A-Toon** — payload-flow, Boxtalk/Service Center-injectie en `dropbear`-pakketten voor Toon 1 (`qb2`) en Toon 2 (`nxt`):
+  [https://github.com/timkoers/Root-A-Toon](https://github.com/timkoers/Root-A-Toon)
+- **ToonSoftwareCollective/Root-A-Toon-USB-Stick** — activatie- en wizardstappen, Toon-meldingen via `bxt`, poort-80 `/rsrc/log` voortgangsmethode en uitgebreide Toon 1/2-documentatie:
+  [https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick](https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick)
+- **ToonSoftwareCollective** — `Root-A-Toon` & `update-rooted.sh`:
+  [https://github.com/ToonSoftwareCollective/Root-A-Toon](https://github.com/ToonSoftwareCollective/Root-A-Toon)

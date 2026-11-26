@@ -2,7 +2,12 @@ import json
 import socket
 import unittest
 
-from toon_root.http_servers import MAX_REQUEST_BODY_BYTES, ToonRootRuntime
+from toon_root.http_servers import (
+    BUNDLED_ASSETS,
+    MAX_REQUEST_BODY_BYTES,
+    PAYLOAD_BASE_URL_TOKEN,
+    ToonRootRuntime,
+)
 
 
 class HttpServersTests(unittest.TestCase):
@@ -65,12 +70,27 @@ class HttpServersTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("<Version>99.99.99</Version>", data.decode("utf-8"))
 
-        # 6. Payload endpoint
+        # 6. Payload endpoint (CRLF -> LF en __PAYLOAD_BASE_URL__ substitutie)
+        runtime.payload_cmd = f"#!/bin/sh\r\ncurl {PAYLOAD_BASE_URL_TOKEN}/assets/update-rooted.sh\r\n"
         code, ctype, data = runtime.dispatch_payload("/payload.sh", "192.168.99.77")
         self.assertEqual(code, 200)
         self.assertIn("text/x-shellscript", ctype)
-        self.assertEqual(data.decode("utf-8"), "killall -9 qt-gui\n")
+        rendered = data.decode("utf-8")
+        self.assertNotIn("\r", rendered)
+        self.assertIn("http://192.168.99.10:8081/assets/update-rooted.sh", rendered)
         self.assertTrue(runtime.payload_delivered)
+
+        # 7. Gebundelde assets (Toon 1 & 2 dropbear + update-rooted.sh) en path-traversal blokkade
+        for asset_name in BUNDLED_ASSETS:
+            acode, actype, adata = runtime.dispatch_payload(f"/assets/{asset_name}", "192.168.99.77")
+            self.assertEqual(acode, 200, msg=f"Asset ontbreekt: {asset_name}")
+            self.assertGreater(len(adata), 1000)
+            if asset_name.endswith(".sh"):
+                self.assertIn("text/x-shellscript", actype)
+                self.assertNotIn(b"\r", adata)
+
+        bad_code, _, _ = runtime.dispatch_payload("/assets/../gui.py", "192.168.99.77")
+        self.assertEqual(bad_code, 404)
 
     def test_validate_content_length(self):
         self.assertEqual(ToonRootRuntime.validate_content_length(None)[:2], (True, 0))

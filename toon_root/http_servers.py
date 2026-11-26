@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Callable
 
 from toon_root.protocol import (
@@ -16,6 +17,13 @@ from toon_root.protocol import (
 )
 
 MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB
+PAYLOAD_BASE_URL_TOKEN = "__PAYLOAD_BASE_URL__"
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+BUNDLED_ASSETS: dict[str, str] = {
+    "dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk": "application/octet-stream",
+    "dropbear_2015.71-r0_qb2.ipk": "application/octet-stream",
+    "update-rooted.sh": "text/x-shellscript; charset=utf-8",
+}
 
 
 class _ReusableDaemonHTTPServer(ThreadingHTTPServer):
@@ -177,21 +185,69 @@ class ToonRootRuntime:
             self.log(f"31080 POST {path} -> 200 {{}}")
         return 200, "application/json", b"{}"
 
+    def render_payload_script(self) -> str:
+        """Normaliseer regeleindes naar Unix LF en vul de actieve payload-URL in."""
+        port_used = self.bound_payload_port or self.payload_port
+        base_url = f"http://{self.laptop_ip}:{port_used}"
+        normalized = self.payload_cmd.replace("\r\n", "\n").replace("\r", "\n").rstrip()
+        return normalized.replace(PAYLOAD_BASE_URL_TOKEN, base_url) + "\n"
+
+    def build_payload_response(self, path: str) -> tuple[int, str, bytes, str | None]:
+        """Bouw HTTP-response voor /payload.sh of lokaal gebundelde /assets/* bestanden."""
+        clean_path = (path or "/").split("?", 1)[0]
+        if clean_path.startswith("/assets/"):
+            asset_name = clean_path[len("/assets/") :]
+            ctype = BUNDLED_ASSETS.get(asset_name)
+            asset_path = ASSETS_DIR / asset_name
+            if not ctype or not asset_path.is_file():
+                return 404, "text/plain; charset=utf-8", b"Asset Not Found", asset_name
+            try:
+                data = asset_path.read_bytes()
+            except OSError:
+                return 500, "text/plain; charset=utf-8", b"Asset Read Error", asset_name
+            if asset_name.endswith(".sh"):
+                text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+                data = text.encode("utf-8")
+            return 200, ctype, data, asset_name
+
+        script_body = self.render_payload_script().encode("utf-8")
+        return 200, "text/x-shellscript; charset=utf-8", script_body, None
+
+    def record_payload_delivery(
+        self,
+        path: str,
+        client_ip: str,
+        asset_name: str | None,
+        status_code: int,
+        is_selftest: bool = False,
+    ) -> None:
+        """Log payload- of asset-download en werk runtime-events bij."""
+        if is_selftest:
+            return
+        port_used = self.bound_payload_port or self.payload_port
+        if asset_name is not None:
+            if status_code == 200:
+                self.log(f"PAYLOAD-ASSET ({port_used}) geleverd aan {client_ip}: {asset_name}")
+                self._emit_event("asset_delivered", f"{client_ip}|{asset_name}")
+            else:
+                self.log(f"PAYLOAD-ASSET ({port_used}) onbekend verzoek ({status_code}) van {client_ip}: {path}")
+            return
+
+        self._mark_payload_delivered()
+        self.log(f"PAYLOAD ({port_used}) geleverd aan {client_ip} op {path}!")
+        self.set_status(f"Payload geleverd aan {client_ip}! Wacht op /rsrc/log of verbind met SSH.")
+        self._emit_event("payload_delivered", client_ip)
+
     def dispatch_payload(
         self,
         path: str,
         client_ip: str,
         is_selftest: bool = False,
     ) -> tuple[int, str, bytes]:
-        """Retourneer de payload-scriptresponse voor de Toon."""
-        script_body = (self.payload_cmd.rstrip() + "\n").encode("utf-8")
-        if not is_selftest:
-            self._mark_payload_delivered()
-            port_used = self.bound_payload_port or self.payload_port
-            self.log(f"PAYLOAD ({port_used}) geleverd aan {client_ip} op {path}!")
-            self.set_status("Payload geleverd aan Toon! Controleer SSH/resultaat op de Toon.")
-            self._emit_event("payload_delivered", client_ip)
-        return 200, "text/x-shellscript; charset=utf-8", script_body
+        """Retourneer de payload- of asset-response en registreer de levering."""
+        code, ctype, data, asset_name = self.build_payload_response(path)
+        self.record_payload_delivery(path, client_ip, asset_name, code, is_selftest=is_selftest)
+        return code, ctype, data
 
     @staticmethod
     def validate_content_length(raw_len: str | None) -> tuple[bool, int, int, bytes]:
@@ -296,20 +352,26 @@ class ToonRootRuntime:
 
             def do_GET(self):
                 is_selftest = self.headers.get("X-Toon-SelfTest") == "1"
-                script_body = (runtime.payload_cmd.rstrip() + "\n").encode("utf-8")
+                code, ctype, data, asset_name = runtime.build_payload_response(self.path)
                 try:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/x-shellscript; charset=utf-8")
-                    self.send_header("Content-Length", str(len(script_body)))
+                    self.send_response(code)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    self.wfile.write(script_body)
+                    self.wfile.write(data)
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError) as exc:
                     runtime.log(f"PAYLOAD verzendfout naar {self.client_address[0]}: {exc}")
                     return
 
-                runtime.dispatch_payload(self.path, self.client_address[0], is_selftest=is_selftest)
+                runtime.record_payload_delivery(
+                    self.path,
+                    self.client_address[0],
+                    asset_name,
+                    code,
+                    is_selftest=is_selftest,
+                )
 
         sc_server: ThreadingHTTPServer | None = None
         pl_server: ThreadingHTTPServer | None = None

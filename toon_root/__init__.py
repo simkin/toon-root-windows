@@ -1,7 +1,12 @@
-"""Toon v1 Root Assistent pakket voor Windows en UniFi OS / Cloud Connector."""
+"""Toon 1 & 2 Root Assistent pakket voor Windows en UniFi OS / Cloud Connector."""
 
 from toon_root.dns_server import LocalDNSServer
-from toon_root.http_servers import ToonRootRuntime
+from toon_root.http_servers import (
+    ASSETS_DIR,
+    BUNDLED_ASSETS,
+    PAYLOAD_BASE_URL_TOKEN,
+    ToonRootRuntime,
+)
 from toon_root.network_utils import (
     find_free_port,
     get_default_gateway_ipv4,
@@ -22,8 +27,11 @@ from toon_root.profile_store import SiteProfile, SiteProfileStore
 from toon_root.unifi_client import CLOUD_API_BASE_URL, UniFiAPIError, UniFiClient
 
 __all__ = [
+    "ASSETS_DIR",
+    "BUNDLED_ASSETS",
     "CLOUD_API_BASE_URL",
     "LocalDNSServer",
+    "PAYLOAD_BASE_URL_TOKEN",
     "SiteProfile",
     "SiteProfileStore",
     "ToonRootRuntime",
