@@ -21,6 +21,7 @@ import requests
 from toon_root.dns_server import LocalDNSServer, parse_dns_query
 from toon_root.http_servers import PAYLOAD_BASE_URL_TOKEN, ToonRootRuntime
 from toon_root.network_utils import (
+    check_windows_firewall_rules,
     find_free_port,
     get_default_gateway_ipv4,
     get_local_ipv4_addresses,
@@ -516,15 +517,15 @@ class ToonRootGUI:
         self.notebook.add(tab, text="1. Preflight & Laptop-IP")
 
         intro = (
-            "Doel: Controleer of deze Windows-laptop klaar is om DNS (:53), Service Center (:31080) en Payload (:8081) te draaien.\n"
-            "• Gebruik Stap 2 als je eerst automatisch een geïsoleerd test-VLAN + Wi-Fi op je UniFi-router of via UniFi Cloud wilt instellen."
+            "Doel: Controleer of deze Windows-laptop klaar is om DNS (:53), Service Center (:31080) en Payload (:8081) voor Toon 1 & Toon 2 te draaien.\n"
+            "• Gebruik Stap 2 voor automatisch VLAN/Wi-Fi op UniFi (lokaal of Cloud), of voor handmatige instructies op elke andere router."
         )
         ttk.Label(tab, text=intro, foreground="#1e293b", justify="left").pack(anchor="w", pady=(0, 8))
 
         ip_frame = ttk.LabelFrame(tab, text="Netwerk- en Poortinstellingen", padding=10)
         ip_frame.pack(fill="x", pady=(0, 8))
 
-        ttk.Label(ip_frame, text="Laptop IPv4 in test-VLAN:", style="Card.TLabel").grid(
+        ttk.Label(ip_frame, text="Laptop IPv4 (bereikbaar voor Toon):", style="Card.TLabel").grid(
             row=0, column=0, sticky="w", padx=4, pady=4
         )
         self.ip_var = tk.StringVar()
@@ -603,6 +604,13 @@ class ToonRootGUI:
             text="Firewall-regels Toevoegen",
             command=self._add_firewall_rules,
         ).pack(side="left", padx=(6, 0))
+        self.btn_sync_vlan_dns = ttk.Button(
+            fix_row,
+            text="Sync UniFi VLAN DNS -> Laptop-IP",
+            command=self._sync_unifi_dns_to_laptop_ip,
+            state="disabled",
+        )
+        self.btn_sync_vlan_dns.pack(side="left", padx=(6, 0))
         ttk.Button(
             fix_row,
             text="Kopieer Checks",
@@ -912,6 +920,11 @@ class ToonRootGUI:
         )
         self.psk_entry = ttk.Entry(step2b, textvariable=self.psk_var, width=26)
         self.psk_entry.grid(row=5, column=1, sticky="ew", padx=4, pady=4)
+        ttk.Label(
+            step2b,
+            text="Tip: '2.4' werkt voor Toon 1 & Toon 2; kies '2.4+5' alleen als je zeker weet dat je Toon 2 gebruikt.",
+            style="Hint.TLabel",
+        ).grid(row=5, column=2, columnspan=2, sticky="w", padx=(12, 4), pady=4)
 
         step2b.columnconfigure(1, weight=1)
         step2b.columnconfigure(3, weight=1)
@@ -1090,11 +1103,18 @@ class ToonRootGUI:
         )
         self.btn_copy_ssh = ttk.Button(
             ssh_row,
-            text="Kopieer SSH-commando",
+            text="Kopieer SSH",
             command=self._copy_ssh_command,
             state="disabled",
         )
         self.btn_copy_ssh.pack(side="right", padx=(6, 0))
+        self.btn_open_ssh = ttk.Button(
+            ssh_row,
+            text="Open SSH",
+            command=self._open_ssh_terminal,
+            state="disabled",
+        )
+        self.btn_open_ssh.pack(side="right", padx=(6, 0))
         ttk.Button(
             ssh_row,
             text="Activatie & Recovery Hulp",
@@ -1130,6 +1150,23 @@ class ToonRootGUI:
             side="left", padx=(6, 0)
         )
 
+        self.payload_mode_var = tk.StringVar(
+            value="Actieve payload: TEST-PAYLOAD (veilig — toont melding + herstart GUI)"
+        )
+        self.payload_mode_label = tk.Label(
+            payload_box,
+            textvariable=self.payload_mode_var,
+            anchor="w",
+            bg="#eff6ff",
+            fg="#1e40af",
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=4,
+            highlightthickness=1,
+            highlightbackground="#bfdbfe",
+        )
+        self.payload_mode_label.pack(fill="x", pady=(0, 6))
+
         ttk.Label(
             payload_box,
             text="Tip: test bij twijfel eerst met 'Test-payload' (toon-melding + GUI-herstart), en kies daarna 'Root-payload (Toon 1 & 2, zelfvoorzienend)' (dropbear SSH + update-rooted.sh lokaal via deze laptop).",
@@ -1150,6 +1187,7 @@ class ToonRootGUI:
         )
         self.payload_editor.pack(fill="both", expand=True)
         self.payload_editor.insert("1.0", DEFAULT_TEST_PAYLOAD)
+        self.payload_editor.bind("<KeyRelease>", lambda _e: self._sync_runtime_payload_live(announce=False))
 
         # Stap 5/6: Afronden & Opruimen
         cleanup_box = ttk.LabelFrame(tab, text="Afronden & Opruimen (laatste stap na rooten)", padding=10)
@@ -1445,16 +1483,17 @@ class ToonRootGUI:
         self._append_log("Poort 53 diagnose:\n" + report)
         messagebox.showinfo("Poort 53 Diagnose", report)
 
-    def _add_firewall_rules(self) -> None:
+    def _add_firewall_rules(self, *, ask_confirm: bool = True, refresh_after: bool = True) -> bool:
         if os.name != "nt":
-            messagebox.showinfo("Alleen Windows", "Windows Firewall-regels zijn alleen van toepassing op Windows.")
-            return
+            if ask_confirm:
+                messagebox.showinfo("Alleen Windows", "Windows Firewall-regels zijn alleen van toepassing op Windows.")
+            return True
         try:
             pl_port = parse_port(self.payload_port_var.get(), 1024, 65535)
         except ValueError:
             pl_port = 8081
 
-        if not messagebox.askyesno(
+        if ask_confirm and not messagebox.askyesno(
             "Windows Firewall-regels toevoegen",
             f"Inkomende Windows Defender Firewall-regels toevoegen voor:\n"
             f"• ToonRoot-DNS (UDP poort 53)\n"
@@ -1462,7 +1501,7 @@ class ToonRootGUI:
             f"• ToonRoot-Payload (TCP poort {pl_port})\n\n"
             "Doorgaan?",
         ):
-            return
+            return False
 
         netsh_cmds = (
             "netsh advfirewall firewall delete rule name=\"ToonRoot-DNS\" > $null 2>&1; "
@@ -1480,29 +1519,87 @@ class ToonRootGUI:
                     text=True,
                     timeout=10.0,
                     check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if proc.returncode == 0:
                     self._append_log(f"Windows Firewall-regels toegevoegd (UDP/53, TCP/31080, TCP/{pl_port}).")
                     self.set_status("Windows Firewall-regels toegevoegd.")
-                    messagebox.showinfo("Firewall OK", "De 3 inkomende firewall-regels zijn toegevoegd.")
-                else:
-                    messagebox.showerror("Firewall-fout", proc.stderr or proc.stdout or "Onbekende fout")
-            else:
-                subprocess.Popen(
-                    [
-                        "powershell",
-                        "-NoProfile",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-Command",
-                        f"Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command','{netsh_cmds.replace(chr(39), chr(39)*2)}'",
-                    ],
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                self._append_log("Firewall-regels aangevraagd via Administrator-UAC.")
-                self.set_status("Firewall-regels toegevoegd via Administrator-prompt.")
+                    if refresh_after:
+                        self._run_preflight_checks()
+                    if ask_confirm:
+                        messagebox.showinfo("Firewall OK", "De 3 inkomende firewall-regels zijn toegevoegd.")
+                    return True
+                messagebox.showerror("Firewall-fout", proc.stderr or proc.stdout or "Onbekende fout")
+                return False
+
+            subprocess.Popen(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    f"Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command','{netsh_cmds.replace(chr(39), chr(39)*2)}'",
+                ],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self._append_log("Firewall-regels aangevraagd via Administrator-UAC.")
+            self.set_status("Firewall-regels toegevoegd via Administrator-prompt.")
+            return True
         except (OSError, subprocess.SubprocessError) as exc:
             messagebox.showerror("Firewall-fout", f"Kon firewall-regels niet instellen: {exc}")
+            return False
+
+    def _sync_unifi_dns_to_laptop_ip(self, on_complete: Callable[[bool], None] | None = None) -> None:
+        selected_ip = self.ip_var.get().strip()
+        if not self.created_network_id:
+            messagebox.showinfo("Geen actief VLAN", "Er is in deze sessie geen UniFi test-VLAN aangemaakt.")
+            if on_complete:
+                on_complete(False)
+            return
+        if not is_valid_ipv4(selected_ip):
+            messagebox.showerror("Ongeldig IP", "Selecteer eerst een geldig Laptop IPv4-adres op Tab 1.")
+            if on_complete:
+                on_complete(False)
+            return
+        try:
+            client = self._get_unifi_client()
+            site_id = self.unifi_site_var.get().strip()
+            if not site_id:
+                raise ValueError("Geen actieve Site ID geselecteerd op Stap 2.")
+        except ValueError as exc:
+            messagebox.showerror("UniFi gegevens nodig", str(exc))
+            if on_complete:
+                on_complete(False)
+            return
+
+        net_id = self.created_network_id
+
+        def _work() -> None:
+            try:
+                client.update_vlan_dhcp_dns(site_id, net_id, selected_ip)
+            finally:
+                client.close()
+
+        def _done(_res: object) -> None:
+            self.vlan_dns_var.set(selected_ip)
+            self._append_log(f"UniFi VLAN {net_id} DHCP DNS bijgewerkt naar {selected_ip}.")
+            self.set_status(f"UniFi test-VLAN DHCP DNS bijgewerkt naar {selected_ip}.")
+            self._run_preflight_checks()
+            if on_complete is not None:
+                on_complete(True)
+            else:
+                messagebox.showinfo(
+                    "UniFi DNS bijgewerkt",
+                    f"De DHCP DNS-server van het test-VLAN wijst nu naar {selected_ip}.\n\n"
+                    "Zorg dat de Toon (eventueel via opnieuw Wi-Fi verbinden / herstart) het nieuwe DNS-adres krijgt.",
+                )
+
+        def _err(_exc: Exception) -> None:
+            if on_complete is not None:
+                on_complete(False)
+
+        self._run_unifi_bg("UniFi VLAN DHCP DNS bijwerken...", _work, _done, on_error=_err)
 
     def _refresh_manual_router_instructions(self) -> None:
         laptop_ip = self.ip_var.get().strip() or "<LAPTOP_IP_UIT_STAP_1>"
@@ -1664,6 +1761,7 @@ class ToonRootGUI:
         self._set_live_check("toon_log", False, "5. Toon voortgang (/rsrc/log) & SSH gereed")
         self.toon_ssh_var.set("Toon IP / SSH: wacht op Toon-contact...")
         self.btn_copy_ssh.configure(state="disabled")
+        self.btn_open_ssh.configure(state="disabled")
         self._set_step_state("toon_contact", "pending")
         self._set_step_state("payload", "pending")
 
@@ -1786,6 +1884,7 @@ class ToonRootGUI:
             has_active_unifi_vlan = bool(
                 self.created_network_id or self.created_wifi_id or self.modified_wifi_snapshot
             )
+            can_sync_vlan_dns = False
             if self.router_mode_var.get() == "manual":
                 entries.append(
                     (
@@ -1797,9 +1896,21 @@ class ToonRootGUI:
                 try:
                     validate_subnet_cidr(subnet_cidr)
                     if is_ip_in_subnet(selected_ip, subnet_cidr):
-                        entries.append(
-                            ("ok", f"[OK] Laptop IP {selected_ip} valt binnen actief test-VLAN {subnet_cidr}.\n")
-                        )
+                        vlan_dns = self.vlan_dns_var.get().strip()
+                        if self.created_network_id and vlan_dns and selected_ip != vlan_dns:
+                            has_warn = True
+                            can_sync_vlan_dns = True
+                            entries.append(
+                                (
+                                    "warn",
+                                    f"[LET OP] Laptop zit in test-VLAN op {selected_ip}, maar UniFi VLAN DHCP DNS staat nog op {vlan_dns}. "
+                                    "Klik op 'Sync UniFi VLAN DNS -> Laptop-IP' of stel vast IP in.\n",
+                                )
+                            )
+                        else:
+                            entries.append(
+                                ("ok", f"[OK] Laptop IP {selected_ip} valt binnen actief test-VLAN {subnet_cidr}.\n")
+                            )
                     else:
                         has_warn = True
                         entries.append(
@@ -1818,6 +1929,16 @@ class ToonRootGUI:
                         "[INFO] Nog geen test-VLAN actief — gebruik Stap 2 als je er een wilt aanmaken, of draai direct op dit netwerk.\n",
                     )
                 )
+
+            if self.toon_runtime and self.toon_runtime.is_running and selected_ip != self.toon_runtime.laptop_ip:
+                has_warn = True
+                entries.append(
+                    (
+                        "warn",
+                        f"[LET OP] Draaiende servers staan nog ingesteld op {self.toon_runtime.laptop_ip} (niet {selected_ip}) — stop/herstart servers op Tab 3.\n",
+                    )
+                )
+            self.btn_sync_vlan_dns.configure(state="normal" if (can_sync_vlan_dns and self._unifi_verified) else "disabled")
 
         # 4. Upstream DNS
         if is_valid_ipv4(upstream_dns):
@@ -1879,8 +2000,21 @@ class ToonRootGUI:
                     has_error = True
                     entries.append(("err", f"[FOUT] Payload-poort: {msgpl}\n"))
         except ValueError as exc:
+            p_port = 8081
             has_error = True
             entries.append(("err", f"[FOUT] Payload-poort: {exc}\n"))
+
+        fw_ok, fw_issues = check_windows_firewall_rules(p_port)
+        if fw_ok:
+            entries.append(("ok", f"[OK] Windows Firewall-regels voor UDP/53, TCP/31080 en TCP/{p_port} aanwezig.\n"))
+        else:
+            has_warn = True
+            entries.append(
+                (
+                    "warn",
+                    f"[LET OP] Windows Firewall: {', '.join(fw_issues)}. Klik hieronder op 'Firewall-regels Toevoegen'.\n",
+                )
+            )
 
         entries.append(
             (
@@ -1901,6 +2035,31 @@ class ToonRootGUI:
         else:
             self._set_step_state("preflight", "done")
 
+    def _sync_runtime_payload_live(self, *, announce: bool = True) -> None:
+        raw = self.payload_editor.get("1.0", "end-1c")
+        norm = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+        if norm == SELF_CONTAINED_ROOT_PAYLOAD.strip():
+            self.payload_mode_var.set(
+                "Actieve payload: ROOT-PAYLOAD (Toon 1 & 2 zelfvoorzienend — installeert dropbear SSH & update-rooted -f)"
+            )
+            self.payload_mode_label.configure(bg="#fef2f2", fg="#991b1b", highlightbackground="#fecaca")
+        elif norm == DEFAULT_TEST_PAYLOAD.strip():
+            self.payload_mode_var.set(
+                "Actieve payload: TEST-PAYLOAD (veilig — toont melding + herstart GUI)"
+            )
+            self.payload_mode_label.configure(bg="#eff6ff", fg="#1e40af", highlightbackground="#bfdbfe")
+        elif norm == SSH_CHECK_PAYLOAD.strip():
+            self.payload_mode_var.set("Actieve payload: DIAGNOSE-PAYLOAD (alleen ps/id naar /tmp/toon_root_check.txt)")
+            self.payload_mode_label.configure(bg="#f8fafc", fg="#334155", highlightbackground="#cbd5e1")
+        else:
+            self.payload_mode_var.set(f"Actieve payload: AANGEPAST SCRIPT ({len(norm)} tekens)")
+            self.payload_mode_label.configure(bg="#fefce8", fg="#854d0e", highlightbackground="#fde047")
+
+        if self.toon_runtime is not None and norm:
+            self.toon_runtime.update_payload_cmd(raw.strip())
+            if announce:
+                self._append_log("Actieve payload op draaiende Payload-server direct bijgewerkt.")
+
     def _load_payload_file(self) -> None:
         path = filedialog.askopenfilename(title="Kies payload-script")
         if not path:
@@ -1916,11 +2075,13 @@ class ToonRootGUI:
             return
         self.payload_editor.delete("1.0", "end")
         self.payload_editor.insert("1.0", content)
+        self._sync_runtime_payload_live(announce=True)
         self._append_log(f"Payload geladen uit {path}")
 
     def _set_root_payload(self) -> None:
         self.payload_editor.delete("1.0", "end")
         self.payload_editor.insert("1.0", SELF_CONTAINED_ROOT_PAYLOAD)
+        self._sync_runtime_payload_live(announce=True)
         self._append_log(
             "Zelfvoorzienende Root-payload (Toon 1 & 2) ingesteld — gebruikt lokaal gebundelde dropbear IPK's & update-rooted.sh."
         )
@@ -1928,11 +2089,13 @@ class ToonRootGUI:
     def _set_test_payload(self) -> None:
         self.payload_editor.delete("1.0", "end")
         self.payload_editor.insert("1.0", DEFAULT_TEST_PAYLOAD)
+        self._sync_runtime_payload_live(announce=True)
         self._append_log("Test-payload ingesteld (Toon-schermmelding + killall -9 qt-gui)")
 
     def _set_diag_payload(self) -> None:
         self.payload_editor.delete("1.0", "end")
         self.payload_editor.insert("1.0", SSH_CHECK_PAYLOAD)
+        self._sync_runtime_payload_live(announce=True)
         self._append_log("Diagnose-payload ingesteld (ps/id naar /tmp/toon_root_check.txt)")
 
     def _copy_ssh_command(self) -> None:
@@ -1942,6 +2105,25 @@ class ToonRootGUI:
         self.root.clipboard_clear()
         self.root.clipboard_append(cmd)
         self.set_status(f"SSH-commando gekopieerd: {cmd} (wachtwoord: toon)")
+
+    def _open_ssh_terminal(self) -> None:
+        if not self._detected_toon_ip:
+            return
+        if os.name != "nt":
+            messagebox.showinfo("SSH", f"Verbind handmatig via:\nssh root@{self._detected_toon_ip}\n(wachtwoord: toon)")
+            return
+        ip = self._detected_toon_ip
+        try:
+            subprocess.Popen(
+                [
+                    "powershell",
+                    "-NoExit",
+                    "-Command",
+                    f"Write-Host 'Verbinden met Toon op {ip} (wachtwoord: toon)' -ForegroundColor Cyan; ssh -o StrictHostKeyChecking=no root@{ip}",
+                ]
+            )
+        except OSError as exc:
+            messagebox.showerror("SSH fout", f"Kon PowerShell SSH-venster niet openen: {exc}")
 
     def _show_activation_recovery_help(self) -> None:
         dlg = tk.Toplevel(self.root)
@@ -2376,6 +2558,16 @@ class ToonRootGUI:
             )
             return
 
+        if self.created_network_id or self.created_wifi_id or self.modified_wifi_snapshot:
+            proceed_dup = messagebox.askyesno(
+                "Al actieve test-omgeving",
+                "Er staat in deze sessie al een tijdelijk test-VLAN / Wi-Fi open op UniFi.\n\n"
+                "Gebruik bij voorkeur eerst 'Opruimen' voordat je opnieuw aanmaakt (anders raak je de tracking van de vorige kwijt).\n\n"
+                "Toch doorgaan zonder eerst op te ruimen?",
+            )
+            if not proceed_dup:
+                return
+
         selected_existing = self._existing_wifi_map.get(self.existing_wifi_var.get().strip())
         target_wifi_id = extract_resource_id(selected_existing) if selected_existing else None
 
@@ -2548,8 +2740,9 @@ class ToonRootGUI:
                 f"VLAN {vlan_id} ({net_name}) en Wi-Fi '{ssid}' zijn ingesteld.\n\n"
                 "Volgende stappen:\n"
                 f"1. Verbind deze laptop met Wi-Fi '{ssid}'.\n"
-                f"2. Zorg dat het Laptop-IP overeenkomt met DNS-IP {dns_ip} (bijv. via vast IP of UniFi client-reservering).\n"
-                "3. Ga naar Tab 1 ('Ververs IP's') en daarna Tab 3 ('Start DNS + 31080/Payload').\n"
+                f"2. Klik op Tab 1 'Ververs IP's'. Krijgt je laptop via DHCP een ander IP dan {dns_ip} (bijv. .20)? "
+                "Klik dan op Tab 1 simpelweg op 'Sync UniFi VLAN DNS -> Laptop-IP' (geen vast IP nodig!).\n"
+                "3. Ga daarna naar Tab 3 ('Start DNS + 31080/Payload').\n"
                 "4. Vergeet na het rooten niet 'Opruimen' te draaien!",
             )
 
@@ -2688,6 +2881,7 @@ class ToonRootGUI:
                 )
                 self.toon_ssh_var.set(f"Toon IP: {detail}  |  SSH: ssh root@{detail}  (wachtwoord: toon)")
                 self.btn_copy_ssh.configure(state="normal")
+                self.btn_open_ssh.configure(state="normal")
                 self._set_step_state("payload", "done")
                 self._start_toon_log_polling(detail)
             elif event_name == "asset_delivered":
@@ -2757,6 +2951,7 @@ class ToonRootGUI:
                 self._detected_toon_ip = client_ip
                 self.toon_ssh_var.set(f"Toon IP: {client_ip}  |  SSH na root: ssh root@{client_ip} (wachtwoord: toon)")
                 self.btn_copy_ssh.configure(state="normal")
+                self.btn_open_ssh.configure(state="normal")
             self._set_live_check(
                 "dns",
                 True,
@@ -2801,6 +2996,24 @@ class ToonRootGUI:
             if not proceed:
                 self.notebook.select(0)
                 return
+        elif (
+            self.created_network_id
+            and self._unifi_verified
+            and is_ip_in_subnet(laptop_ip, subnet_cidr)
+            and self.vlan_dns_var.get().strip()
+            and laptop_ip != self.vlan_dns_var.get().strip()
+        ):
+            vlan_dns = self.vlan_dns_var.get().strip()
+            sync_now = messagebox.askyesno(
+                "UniFi VLAN DNS aanpassen?",
+                f"Je laptop zit in het test-VLAN op {laptop_ip}, maar de UniFi DHCP DNS staat nog op {vlan_dns}.\n\n"
+                f"Zal ik UniFi VLAN DNS eerst automatisch bijwerken naar {laptop_ip} voordat de servers starten?",
+            )
+            if sync_now:
+                self._sync_unifi_dns_to_laptop_ip(
+                    on_complete=lambda ok: self.start_services() if ok else None
+                )
+                return
 
         self.stop_services()
 
@@ -2827,6 +3040,19 @@ class ToonRootGUI:
                 "Tip: Gebruik op Tab 1 de knoppen 'Herstart als Administrator' of 'Poort 53 Diagnose'.",
             )
             return
+
+        if os.name == "nt" and is_windows_admin():
+            fw_ok, fw_issues = check_windows_firewall_rules(payload_port)
+            if not fw_ok:
+                add_fw = messagebox.askyesno(
+                    "Windows Firewall-regels ontbreken",
+                    f"Controles zagen firewall-aandachtspunt(en):\n- "
+                    + "\n- ".join(fw_issues)
+                    + f"\n\nZonder regels voor UDP/53, TCP/31080 en TCP/{payload_port} kan de Toon geen verbinding maken.\n\n"
+                    "Nu automatisch toevoegen voordat de servers starten?",
+                )
+                if add_fw:
+                    self._add_firewall_rules(ask_confirm=False, refresh_after=False)
 
         self._reset_live_checks()
 

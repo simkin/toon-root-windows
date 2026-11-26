@@ -66,6 +66,16 @@ class ToonRootRuntime:
         self._pl_thread: threading.Thread | None = None
 
     @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._sc_server is not None and self._pl_server is not None
+
+    def update_payload_cmd(self, payload_cmd: str) -> None:
+        """Werk het payload-script live bij terwijl de server draait."""
+        with self._lock:
+            self.payload_cmd = payload_cmd
+
+    @property
     def commonname(self) -> str:
         with self._lock:
             return self._commonname
@@ -187,9 +197,12 @@ class ToonRootRuntime:
 
     def render_payload_script(self) -> str:
         """Normaliseer regeleindes naar Unix LF en vul de actieve payload-URL in."""
-        port_used = self.bound_payload_port or self.payload_port
-        base_url = f"http://{self.laptop_ip}:{port_used}"
-        normalized = self.payload_cmd.replace("\r\n", "\n").replace("\r", "\n").rstrip()
+        with self._lock:
+            raw_cmd = self.payload_cmd
+            port_used = self._pl_server.server_port if self._pl_server else self.payload_port
+            host = self.laptop_ip
+        base_url = f"http://{host}:{port_used}"
+        normalized = raw_cmd.replace("\r\n", "\n").replace("\r", "\n").rstrip()
         return normalized.replace(PAYLOAD_BASE_URL_TOKEN, base_url) + "\n"
 
     def build_payload_response(self, path: str) -> tuple[int, str, bytes, str | None]:

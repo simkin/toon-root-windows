@@ -23,20 +23,22 @@ Een Nederlandstalige Windows-GUI en **zelfvoorzienende** lokale DNS/HTTP-servert
       - `update-rooted.sh` (`ToonSoftwareCollective`, draait met `-f` voor lokale/configuratiefixes)
     - Daardoor krijgt je Toon direct SSH-toegang (`root` / wachtwoord `toon`) vanaf je eigen laptop, ook zonder dat je een apart Linux/Pi-accesspoint hoeft op te zetten. *(Optionele ToonStore/mod-downloads vanuit `update-rooted.sh -f` gebruiken internet als dat op het test-Wi-Fi aanwezig is.)*
 - **Live voortgang, `/rsrc/log`-polling & SSH-hand-off:**
-  - In **Tab 3 (`3. Payload & Uitvoering`)** staan kant-en-klare presets (**Root-payload Toon 1 & 2 (zelfvoorzienend)**, **Test-payload (schermmelding + GUI herstart)**, **Diagnose-payload** en **Laad Payload-bestand...**).
-  - Zodra de Toon de payload ophaalt, pollt de GUI automatisch `http://<Toon-IP>/rsrc/log`, streamt alle regels naar **Live Logs**, en geeft het directe **`ssh root@<Toon-IP>`** commando (wachtwoord `toon`) met kopieerknop.
+  - In **Tab 3 (`3. Payload & Uitvoering`)** staan kant-en-klare presets (**Root-payload Toon 1 & 2 (zelfvoorzienend)**, **Test-payload (schermmelding + GUI herstart)**, **Diagnose-payload** en **Laad Payload-bestand...**), plus een duidelijke badge welke payload actief is.
+  - Presets of bewerkingen in de editor worden ook direct live doorgevoerd als de lokale server al draait.
+  - Zodra de Toon de payload ophaalt, pollt de GUI automatisch `http://<Toon-IP>/rsrc/log`, streamt alle regels naar **Live Logs**, toont het **`ssh root@<Toon-IP>`** commando (wachtwoord `toon`) met **Kopieer SSH** en **Open SSH**.
 - **Twee router-werkmodi in de GUI:**
   1. **UniFi Router (Integration API v1):**
      - Ondersteuning voor **lokale UniFi OS-consoles** én **UniFi Cloud Connector** (`api.ui.com`).
      - Ophalen van alle sites onder je beheer.
      - Kiezen tussen een **bestaand Wi-Fi-netwerk tijdelijk aanpassen** (met vergrendelde basisvelden en herstel naar originele instellingen bij opschonen) of een **tijdelijk nieuw test-VLAN + Wi-Fi-netwerk aanmaken**.
+     - **1-klik `Sync UniFi VLAN DNS -> Laptop-IP`:** krijgt je laptop via DHCP een ander IP (bijv. `.20`) dan vooraf ingesteld (`.10`), dan werk je de UniFi DHCP DNS in één klik bij zonder statische Windows-IP-instellingen.
      - **Lokaal opgeslagen site-profielen** (`~/.toon_root_profiles.json`) waarbij UniFi API-keys versleuteld worden opgeslagen via **Windows DPAPI**.
   2. **Andere router (handmatig / niet-UniFi):**
      - Vervangt de UniFi-instellingen door concrete instructies voor elke andere router/Wi-Fi, inclusief advies voor een tijdelijk Wi-Fi-netwerk en de exacte DNS-instelling (`<laptop-IP>`).
 - **Preflight & Windows-robuustheid:**
-  - Automatische detectie van actief laptop-IPv4, standaardgateway en virtuele adapters.
+  - Automatische detectie van actief laptop-IPv4, standaardgateway, virtuele adapters en **automatische controle op Windows Defender Firewall-regels** (`ToonRoot-DNS`, `ToonRoot-ServiceCenter`, `ToonRoot-Payload`, incl. poortcheck bij gewijzigde Payload-poort).
   - Slimme `UDP/53`-poortresolutie: als Windows ICS (`SharedAccess`) of een andere service op `0.0.0.0:53` zit, wordt waar mogelijk specifiek op het gekozen laptop-IPv4 gebonden in plaats van direct te blokkeren.
-  - Knoppen voor **Administrator-herstart**, **Poort 53-diagnose** (`get_port_owners`), **Windows Firewall-regel** toevoegen en kopiëren van alle meldingen/commando's.
+  - Knoppen voor **Administrator-herstart**, **Poort 53-diagnose** (`get_port_owners`), **Windows Firewall-regel** toevoegen (met automatische aanbod bij starten als Admin) en kopiëren van alle meldingen/commando's.
   - **Lokale zelftest** die DNS, Service Center (`31080`) en de actieve Payload-poort end-to-end test vóór je de Toon verbindt.
 
 ---

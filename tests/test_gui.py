@@ -176,6 +176,7 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertIn("dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk", root_txt)
                     self.assertIn("dropbear_2015.71-r0_qb2.ipk", root_txt)
                     self.assertIn(f"{PAYLOAD_BASE_URL_TOKEN}/assets/update-rooted.sh", root_txt)
+                    self.assertIn("ROOT-PAYLOAD", gui.payload_mode_var.get())
                     self.assertIn("https://github.com/timkoers/Root-A-Toon", dict(CREDITS_REPOS).values())
                     self.assertIn(
                         "https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick",
@@ -183,6 +184,31 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     )
                     gui._set_test_payload()
                     self.assertIn("killall -9 qt-gui", gui.payload_editor.get("1.0", "end-1c"))
+                    self.assertIn("TEST-PAYLOAD", gui.payload_mode_var.get())
+
+                    # Live payload sync updates draaiende ToonRootRuntime direct
+                    fake_rt = ToonRootRuntime(
+                        laptop_ip="192.168.99.20",
+                        payload_port=8081,
+                        payload_cmd="init",
+                        log_fn=lambda _: None,
+                        status_fn=lambda _: None,
+                    )
+                    gui.toon_runtime = fake_rt
+                    gui._set_root_payload()
+                    self.assertIn("update-rooted.sh", fake_rt.payload_cmd)
+                    gui.toon_runtime = None
+
+                    # Sync UniFi VLAN DNS knop wordt actief bij IP-afwijking binnen test-VLAN
+                    gui._set_step2b_unlocked(True)
+                    gui.created_network_id = "net-99"
+                    gui.subnet_var.set("192.168.99.1/24")
+                    gui.vlan_dns_var.set("192.168.99.10")
+                    gui.ip_var.set("192.168.99.20")
+                    with patch("toon_root.gui.get_local_ipv4_addresses", return_value=["192.168.99.20"]):
+                        gui._run_preflight_checks()
+                    self.assertEqual(str(gui.btn_sync_vlan_dns.cget("state")), "normal")
+                    gui.created_network_id = None
 
                     # SelfTest DNS hit on 127.0.0.1 must not mark Toon DNS badge as done
                     gui._selftest_busy = True
@@ -191,14 +217,16 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertEqual(gui.status_var.get(), "Test status 2")
                     self.assertTrue(gui._live_checks["dns"].cget("text").startswith("[ ]"))
 
-                    # Echt Toon-IP via DNS zet SSH-commando klaar en kopieer-knop actief
+                    # Echt Toon-IP via DNS zet SSH-commando klaar en kopieer/open-knoppen actief
                     gui._selftest_busy = False
                     gui._on_dns_toon_ip("192.168.99.55")
                     root.update()
                     self.assertEqual(gui._detected_toon_ip, "192.168.99.55")
                     self.assertIn("ssh root@192.168.99.55", gui.toon_ssh_var.get())
                     self.assertEqual(str(gui.btn_copy_ssh.cget("state")), "normal")
+                    self.assertEqual(str(gui.btn_open_ssh.cget("state")), "normal")
 
+                    checks_txt = gui.checks_text.get("1.0", "end-1c")
                     gui._copy_checks()
                     self.assertEqual(root.clipboard_get(), checks_txt)
                 finally:

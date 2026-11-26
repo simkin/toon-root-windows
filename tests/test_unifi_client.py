@@ -275,6 +275,38 @@ class UniFiClientTests(unittest.TestCase):
             )
         self.assertIn("Wi-Fi wachtwoord", str(ctx.exception))
 
+    def test_update_vlan_dhcp_dns_updates_and_falls_back_on_400(self):
+        session = MagicMock(spec=requests.Session)
+        session.request.side_effect = [
+            _mock_response(
+                200,
+                {
+                    "id": "net-99",
+                    "name": "ToonRoot",
+                    "vlanId": 99,
+                    "ipv4Configuration": {
+                        "subnet": "192.168.99.1/24",
+                        "dhcpConfiguration": {
+                            "enabled": True,
+                            "startIp": "192.168.99.20",
+                            "stopIp": "192.168.99.250",
+                            "dnsServerIpAddresses": ["192.168.99.10"],
+                        },
+                    },
+                },
+            ),
+            _mock_response(400, {"message": "unknown field dnsServerIpAddresses"}),
+            _mock_response(200, {"id": "net-99"}, text='{"id": "net-99"}'),
+        ]
+        client = UniFiClient("https://192.168.1.1", "key", session=session)
+        res = client.update_vlan_dhcp_dns("site-1", "net-99", "192.168.99.20")
+        self.assertEqual(res["id"], "net-99")
+        put_payload = session.request.call_args_list[2].kwargs["json"]
+        self.assertEqual(
+            put_payload["ipv4Configuration"]["dhcpConfiguration"]["dnsServerIps"],
+            ["192.168.99.20"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from toon_root.network_utils import (
+    check_windows_firewall_rules,
     find_free_port,
     get_default_gateway_ipv4,
     get_local_ipv4_addresses,
@@ -148,6 +149,32 @@ class NetworkUtilsTests(unittest.TestCase):
         ):
             found = find_free_port(8081, "tcp", preferred_ip="192.168.0.159")
         self.assertEqual(found, (8082, "0.0.0.0"))
+
+    def test_check_windows_firewall_rules_detects_missing_and_mismatched_ports(self):
+        fake_ok = [
+            MagicMock(returncode=0, stdout="Rule Name: ToonRoot-DNS\nEnabled: Yes\nLocalPort: 53\n"),
+            MagicMock(returncode=0, stdout="Rule Name: ToonRoot-ServiceCenter\nEnabled: Yes\nLocalPort: 31080\n"),
+            MagicMock(returncode=0, stdout="Rule Name: ToonRoot-Payload\nEnabled: Yes\nLocalPort: 8082\n"),
+        ]
+        with patch("toon_root.network_utils.os.name", "nt"), patch(
+            "toon_root.network_utils.subprocess.run", side_effect=fake_ok
+        ):
+            ok, issues = check_windows_firewall_rules(8082)
+        self.assertTrue(ok)
+        self.assertEqual(issues, [])
+
+        fake_bad = [
+            MagicMock(returncode=1, stdout=""),
+            MagicMock(returncode=0, stdout="Regelnaam: ToonRoot-ServiceCenter\nIngeschakeld: Nee\nLokale poort: 31080\n"),
+            MagicMock(returncode=0, stdout="Regelnaam: ToonRoot-Payload\nIngeschakeld: Ja\nLokale poort: 8081\n"),
+        ]
+        with patch("toon_root.network_utils.os.name", "nt"), patch(
+            "toon_root.network_utils.subprocess.run", side_effect=fake_bad
+        ):
+            ok2, issues2 = check_windows_firewall_rules(8082)
+        self.assertFalse(ok2)
+        self.assertEqual(len(issues2), 3)
+        self.assertIn("8082", issues2[2])
 
 
 if __name__ == "__main__":

@@ -307,6 +307,47 @@ def get_port_owners(port: int, proto: str = "udp") -> list[str]:
     return owners
 
 
+def check_windows_firewall_rules(payload_port: int) -> tuple[bool, list[str]]:
+    """Controleer of de ToonRoot Windows Firewall-regels bestaan en de actieve payload-poort dekken."""
+    if os.name != "nt":
+        return True, []
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    expected: list[tuple[str, str]] = [
+        ("ToonRoot-DNS", "53"),
+        ("ToonRoot-ServiceCenter", "31080"),
+        ("ToonRoot-Payload", str(int(payload_port))),
+    ]
+    issues: list[str] = []
+    for rule_name, expected_port in expected:
+        try:
+            proc = subprocess.run(
+                ["netsh", "advfirewall", "firewall", "show", "rule", f"name={rule_name}"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+                creationflags=creationflags,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+        out = proc.stdout or ""
+        if proc.returncode != 0 or not out.strip():
+            issues.append(f"{rule_name} (poort {expected_port}) ontbreekt")
+            continue
+
+        lower_out = out.lower()
+        if "enabled: no" in lower_out or "ingeschakeld: nee" in lower_out:
+            issues.append(f"{rule_name} staat uitgeschakeld")
+            continue
+
+        if rule_name == "ToonRoot-Payload" and not re.search(rf"\b{re.escape(expected_port)}\b", out):
+            issues.append(f"{rule_name} dekt huidige poort {expected_port} niet")
+
+    return len(issues) == 0, issues
+
+
 def is_windows_admin() -> bool:
     """Controleer of het huidige proces onder Windows met Administrator-rechten draait."""
     if os.name != "nt":

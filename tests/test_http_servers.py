@@ -114,10 +114,15 @@ class HttpServersTests(unittest.TestCase):
         )
         runtime.start()
         try:
+            self.assertTrue(runtime.is_running)
             self.assertIsNotNone(runtime.bound_sc_port)
             self.assertIsNotNone(runtime.bound_payload_port)
+            runtime.update_payload_cmd("echo live-update")
+            self.assertIn("echo live-update", runtime.render_payload_script())
         finally:
             runtime.stop()
+
+        self.assertFalse(runtime.is_running)
 
         self.assertIsNone(runtime.bound_sc_port)
         self.assertIsNone(runtime.bound_payload_port)

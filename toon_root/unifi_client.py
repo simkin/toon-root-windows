@@ -9,7 +9,7 @@ from typing import Any, Iterable
 import requests
 import urllib3
 
-from toon_root.network_utils import validate_subnet_cidr
+from toon_root.network_utils import is_valid_ipv4, validate_subnet_cidr
 
 
 class UniFiAPIError(RuntimeError):
@@ -598,6 +598,70 @@ class UniFiClient:
                 url=last_err.url,
                 details=last_err.details,
             ) from last_err
+        raise last_err
+
+    def get_network(self, site_id: str, network_id: str) -> dict[str, Any]:
+        """Haal de volledige configuratie van een specifiek UniFi-netwerk (VLAN) op."""
+        resp = self._request(
+            "GET",
+            f"/sites/{site_id}/networks/{network_id}",
+            timeout=10.0,
+        )
+        data = resp.json()
+        if isinstance(data, dict) and isinstance(data.get("data"), dict):
+            return data["data"]
+        return data if isinstance(data, dict) else {}
+
+    def update_vlan_dhcp_dns(
+        self,
+        site_id: str,
+        network_id: str,
+        dns_server_ip: str,
+    ) -> dict[str, Any]:
+        """Werk alleen de DHCP DNS-server van een bestaand UniFi VLAN-netwerk bij."""
+        if not is_valid_ipv4(dns_server_ip):
+            raise ValueError(f"Ongeldig DNS IPv4-adres: {dns_server_ip!r}")
+        current = self.get_network(site_id, network_id)
+        base = {
+            k: v
+            for k, v in current.items()
+            if k not in ("id", "_id", "metadata", "createdAt", "updatedAt")
+        }
+        ipv4 = dict(base.get("ipv4Configuration") or {})
+        dhcp = dict(ipv4.get("dhcpConfiguration") or {})
+
+        variant_primary = dict(base)
+        dhcp_primary = dict(dhcp)
+        dhcp_primary["enabled"] = True
+        dhcp_primary["dnsServerIpAddresses"] = [dns_server_ip]
+        ipv4_primary = dict(ipv4)
+        ipv4_primary["dhcpConfiguration"] = dhcp_primary
+        variant_primary["ipv4Configuration"] = ipv4_primary
+
+        variant_alt = dict(base)
+        dhcp_alt = dict(dhcp)
+        dhcp_alt.pop("dnsServerIpAddresses", None)
+        dhcp_alt["enabled"] = True
+        dhcp_alt["dnsServerIps"] = [dns_server_ip]
+        ipv4_alt = dict(ipv4)
+        ipv4_alt["dhcpConfiguration"] = dhcp_alt
+        variant_alt["ipv4Configuration"] = ipv4_alt
+
+        last_err: UniFiAPIError | None = None
+        for payload in (variant_primary, variant_alt):
+            try:
+                resp = self._request(
+                    "PUT",
+                    f"/sites/{site_id}/networks/{network_id}",
+                    json_body=payload,
+                    timeout=15.0,
+                )
+                return resp.json() if resp.text.strip() else {}
+            except UniFiAPIError as exc:
+                last_err = exc
+                if exc.status_code not in (400, 422):
+                    raise
+        assert last_err is not None
         raise last_err
 
     def delete_wifi_broadcast(self, site_id: str, broadcast_id: str) -> None:
