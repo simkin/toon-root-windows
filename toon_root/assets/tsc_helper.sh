@@ -1,5 +1,5 @@
 #!/bin/sh
-# Self-authored Toon runtime helper (/usr/bin/tsc).
+# Rewritten Toon runtime helper (/usr/bin/tsc).
 # Handles /tmp/tsc.command actions from ToonStore/apps without forced auto-updates.
 
 [ -f /etc/profile ] && . /etc/profile

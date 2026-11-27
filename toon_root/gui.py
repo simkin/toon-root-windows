@@ -114,8 +114,8 @@ CREDITS_REPOS = [
     ("ToonSoftwareCollective — Root-A-Toon & Toon-ecosystem (inspiratie & IPK/QML-pakketten)", "https://github.com/ToonSoftwareCollective/Root-A-Toon"),
     ("timkoers/Root-A-Toon (payload-flow & dropbear IPK-pakketten)", "https://github.com/timkoers/Root-A-Toon"),
     ("ToonSoftwareCollective/Root-A-Toon-USB-Stick (activatie- & logflow)", "https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick"),
-    ("ToonSoftwareCollective/freetoon (FreeToon launcher & snelle LVGL-UI)", "https://github.com/ToonSoftwareCollective/freetoon"),
-    ("ToonSoftwareCollective/ReToon (ReToon Home Assistant wandpaneel-OS)", "https://github.com/ToonSoftwareCollective/ReToon"),
+    ("ToonSoftwareCollective/freetoon & ToonzDev/freetoon-lvgl (FreeToon — IerlandFan)", "https://github.com/ToonSoftwareCollective/freetoon"),
+    ("ToonSoftwareCollective/ReToon & ReToon-images (Home Assistant wandpaneel-OS)", "https://github.com/ToonSoftwareCollective/ReToon"),
 ]
 
 
@@ -2483,7 +2483,7 @@ class ToonRootGUI:
 
         ttk.Label(
             wrap,
-            text="Zelfgeschreven root-scripts in toon_root/assets/ (toon_apply_root.sh & tsc_helper.sh); gebundelde pakketten: dropbear (qb2 & nxt), toonstore, freetoon, retoon en cacert.pem.",
+            text="Herschreven root-scripts in toon_root/assets/ (toon_apply_root.sh & tsc_helper.sh); gebundelde pakketten: dropbear (qb2 & nxt), toonstore, freetoon, retoon en cacert.pem.",
             wraplength=690,
             foreground="#475569",
         ).pack(anchor="w", pady=(8, 4))

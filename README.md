@@ -92,7 +92,7 @@ Kies bovenaan één van de twee opties:
 
 ## Wat zit erin en hoe werkt het onder de motorkap?
 
-Alle benodigde root-scripts in deze repo zijn zelfgeschreven in POSIX `sh` voor BusyBox op de Toon:
+Alle benodigde root-scripts in deze repo zijn herschreven in POSIX `sh` voor BusyBox op de Toon (op basis van de community-documentatie):
 
 - [toon_root/dns_server.py](toon_root/dns_server.py) — kleine pure-Python UDP DNS-server (`feed.hae.int` → laptop-IP, AWS IoT → `0.0.0.0`, rest doorgestuurd).
 - [toon_root/http_servers.py](toon_root/http_servers.py) — fake Service Center (`31080`) + Payload/Asset-webserver (`8081` of automatisch een vrije TCP-poort). Zorgt ook voor Unix LF-regeleindes en transparante caching van `resources-<arch>-<versie>.zip` in `%USERPROFILE%\.toon_root_cache`.
@@ -115,5 +115,5 @@ Deze tool bouwt voort op het werk en onderzoek van de Toon-community:
 - **timkoers/Root-A-Toon** — oorspronkelijke Service Center-injectie en `dropbear`-pakketten: [https://github.com/timkoers/Root-A-Toon](https://github.com/timkoers/Root-A-Toon)
 - **ToonSoftwareCollective/Root-A-Toon-USB-Stick** — activatieflow, `/rsrc/log`-feedback en Toon 1/2-documentatie: [https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick](https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick)
 - **ToonSoftwareCollective/Root-A-Toon** — ToonStore en het Toon-mod-ecosysteem: [https://github.com/ToonSoftwareCollective/Root-A-Toon](https://github.com/ToonSoftwareCollective/Root-A-Toon)
-- **ToonSoftwareCollective/freetoon** — FreeToon launcher & moderne C/LVGL-interface: [https://github.com/ToonSoftwareCollective/freetoon](https://github.com/ToonSoftwareCollective/freetoon)
-- **ToonSoftwareCollective/ReToon** — ReToon Home Assistant wandpaneel-OS: [https://github.com/ToonSoftwareCollective/ReToon](https://github.com/ToonSoftwareCollective/ReToon)
+- **ToonSoftwareCollective/freetoon** (gebaseerd op werk van IerlandFan & `ToonzDev/freetoon-lvgl`) — FreeToon launcher & moderne C/LVGL-interface: [https://github.com/ToonSoftwareCollective/freetoon](https://github.com/ToonSoftwareCollective/freetoon) & [https://github.com/ToonzDev/freetoon-lvgl](https://github.com/ToonzDev/freetoon-lvgl)
+- **ToonSoftwareCollective/ReToon** (`ReToon-images`) — ReToon Home Assistant wandpaneel-OS: [https://github.com/ToonSoftwareCollective/ReToon](https://github.com/ToonSoftwareCollective/ReToon) & [https://github.com/ToonSoftwareCollective/ReToon-images](https://github.com/ToonSoftwareCollective/ReToon-images)
