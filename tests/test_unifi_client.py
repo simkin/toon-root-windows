@@ -130,7 +130,14 @@ class UniFiClientTests(unittest.TestCase):
         )
         self.assertEqual(
             removed,
-            {"wifi_ids": ["w-1"], "restored_wifi_ids": [], "network_ids": ["n-1"]},
+            {
+                "wifi_ids": ["w-1"],
+                "restored_wifi_ids": [],
+                "network_ids": ["n-1"],
+                "errors": [],
+                "remaining_wifi": False,
+                "remaining_network": False,
+            },
         )
 
         delete_urls = [url for m, url in call_order if m == "DELETE"]
@@ -202,7 +209,17 @@ class UniFiClientTests(unittest.TestCase):
             network_id="net-99",
             restore_wifi=("w-existing", snap),
         )
-        self.assertEqual(res, {"wifi_ids": [], "restored_wifi_ids": ["w-existing"], "network_ids": ["net-99"]})
+        self.assertEqual(
+            res,
+            {
+                "wifi_ids": [],
+                "restored_wifi_ids": ["w-existing"],
+                "network_ids": ["net-99"],
+                "errors": [],
+                "remaining_wifi": False,
+                "remaining_network": False,
+            },
+        )
         self.assertEqual([(m, u.split("/sites/site-1")[1]) for m, u, _ in calls], [
             ("PUT", "/wifi/broadcasts/w-existing"),
             ("DELETE", "/networks/net-99"),
@@ -306,6 +323,29 @@ class UniFiClientTests(unittest.TestCase):
             put_payload["ipv4Configuration"]["dhcpConfiguration"]["dnsServerIps"],
             ["192.168.99.20"],
         )
+
+    def test_cleanup_handles_404_idempotently_and_continues_on_partial_failure(self):
+        session = MagicMock(spec=requests.Session)
+        session.request.side_effect = [
+            _mock_response(500, {"message": "wifi delete temp error"}),
+            _mock_response(404, {"message": "not found"}),
+        ]
+        client = UniFiClient("https://192.168.1.1", "key", session=session)
+        res = client.cleanup_test_resources("site-1", wifi_id="w-1", network_id="net-99")
+        self.assertTrue(res["remaining_wifi"])
+        self.assertFalse(res["remaining_network"])
+        self.assertEqual(res["network_ids"], ["net-99"])
+        self.assertEqual(len(res["errors"]), 1)
+
+    def test_invalid_json_response_raises_clean_unifi_api_error(self):
+        session = MagicMock(spec=requests.Session)
+        bad_resp = _mock_response(200, text="<html>Bad Gateway</html>")
+        bad_resp.json.side_effect = ValueError("Expecting value")
+        session.request.return_value = bad_resp
+        client = UniFiClient("https://192.168.1.1", "key", session=session)
+        with self.assertRaises(UniFiAPIError) as ctx:
+            client.list_sites()
+        self.assertIn("Ongeldig JSON-antwoord", str(ctx.exception))
 
 
 if __name__ == "__main__":

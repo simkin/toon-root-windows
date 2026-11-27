@@ -64,17 +64,22 @@ install_dropbear_and_password() {
 
     if [ -n "$ASSET_BASE_URL" ]; then
         log_msg "Downloading ${IPK_NAME} from ${ASSET_BASE_URL}..."
-        curl -fNks --connect-timeout 3 --max-time 30 "${ASSET_BASE_URL}/${IPK_NAME}" -o "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1
-        if [ -s "/tmp/${IPK_NAME}" ]; then
-            opkg install "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1
-            rm -f "/tmp/${IPK_NAME}"
+        if curl -fNks --connect-timeout 3 --max-time 30 "${ASSET_BASE_URL}/${IPK_NAME}" -o "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 && [ -s "/tmp/${IPK_NAME}" ]; then
+            opkg install "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 || log_msg "[WARN] opkg install ${IPK_NAME} returned non-zero"
         else
             log_msg "[WARN] Failed to fetch ${IPK_NAME}"
         fi
+        rm -f "/tmp/${IPK_NAME}"
     fi
 
     if [ -f "$TARGET_AUTH" ]; then
+        AUTH_BAK="${BACKUP_DIR}/passwd.bak"
+        [ "$TARGET_AUTH" = "/etc/shadow" ] && AUTH_BAK="${BACKUP_DIR}/shadow.bak"
         sed -i "s#^root:[^:]*:#root:${ROOT_PASS_HASH}:#" "$TARGET_AUTH"
+        if ! grep -q "^root:${ROOT_PASS_HASH}:" "$TARGET_AUTH" 2>/dev/null || [ ! -s "$TARGET_AUTH" ]; then
+            [ -s "$AUTH_BAK" ] && cp "$AUTH_BAK" "$TARGET_AUTH"
+            log_msg "[WARN] Restored backup of ${TARGET_AUTH} after unexpected edit failure"
+        fi
     fi
 
     /etc/init.d/iptables restart >> "$LOG_FILE" 2>&1
@@ -178,16 +183,21 @@ patch_lighttpd_and_certs() {
     if [ -f "$LIGHTTPD_CONF" ] && ! grep -q '"sensors"' "$LIGHTTPD_CONF"; then
         cp "$LIGHTTPD_CONF" "${LIGHTTPD_CONF}.backup" 2>/dev/null
         sed -i '/"\.tar\.bz2"/a\  ".json" => "application/json",\n  "sensors" => "application/json",' "$LIGHTTPD_CONF"
+        if [ ! -s "$LIGHTTPD_CONF" ] || ! grep -q '"sensors"' "$LIGHTTPD_CONF" 2>/dev/null; then
+            [ -s "${LIGHTTPD_CONF}.backup" ] && cp "${LIGHTTPD_CONF}.backup" "$LIGHTTPD_CONF"
+            log_msg "[WARN] Restored ${LIGHTTPD_CONF} backup after patch verification failed"
+        fi
     fi
 
     if [ -n "$ASSET_BASE_URL" ]; then
         mkdir -p /usr/local/share/ca-certificates
-        if curl -fNks --connect-timeout 3 --max-time 15 "${ASSET_BASE_URL}/cacert.pem" -o /tmp/mozilla.crt; then
-            if [ -s /tmp/mozilla.crt ]; then
-                mv -f /tmp/mozilla.crt /usr/local/share/ca-certificates/mozilla.crt
-                /usr/sbin/update-ca-certificates >> "$LOG_FILE" 2>&1
-                log_msg "Updated CA certificate store from local bundle"
-            fi
+        if curl -fNks --connect-timeout 3 --max-time 15 "${ASSET_BASE_URL}/cacert.pem" -o /tmp/mozilla.crt && [ -s /tmp/mozilla.crt ]; then
+            mv -f /tmp/mozilla.crt /usr/local/share/ca-certificates/mozilla.crt
+            /usr/sbin/update-ca-certificates >> "$LOG_FILE" 2>&1
+            log_msg "Updated CA certificate store from local bundle"
+        else
+            rm -f /tmp/mozilla.crt
+            log_msg "[WARN] Could not download local cacert.pem"
         fi
     fi
 }
@@ -333,7 +343,7 @@ trigger_extra_ui_switch() {
 
 install_tsc_helper() {
     if [ -n "$ASSET_BASE_URL" ]; then
-        if curl -fNks --connect-timeout 3 --max-time 15 "${ASSET_BASE_URL}/tsc_helper.sh" -o /usr/bin/tsc.new && [ -s /usr/bin/tsc.new ]; then
+        if curl -fNks --connect-timeout 3 --max-time 15 "${ASSET_BASE_URL}/tsc_helper.sh" -o /usr/bin/tsc.new && [ -s /usr/bin/tsc.new ] && sh -n /usr/bin/tsc.new 2>/dev/null; then
             mv -f /usr/bin/tsc.new /usr/bin/tsc
             chmod +x /usr/bin/tsc
             if [ -f /etc/inittab ] && ! grep -q "^tscs:" /etc/inittab; then
@@ -341,6 +351,9 @@ install_tsc_helper() {
             fi
             init q >/dev/null 2>&1
             log_msg "Installed rewritten /usr/bin/tsc helper daemon"
+        else
+            rm -f /usr/bin/tsc.new
+            log_msg "[WARN] Could not validate or install /usr/bin/tsc helper"
         fi
     fi
 }

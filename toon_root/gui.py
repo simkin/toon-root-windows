@@ -3101,11 +3101,21 @@ class ToonRootGUI:
                             frequencies_ghz=freqs,
                         )
                 except Exception as wifi_exc:
+                    rolled_back = False
+                    rollback_err: str | None = None
+                    if created_net_id:
+                        try:
+                            client.delete_network(site_id, created_net_id)
+                            rolled_back = True
+                        except Exception as rb_exc:
+                            rollback_err = str(rb_exc)
                     return {
-                        "net_id": created_net_id,
+                        "net_id": None if rolled_back else created_net_id,
                         "wifi_id": None,
                         "modified_snapshot": None,
                         "partial_error": str(wifi_exc),
+                        "rolled_back": rolled_back,
+                        "rollback_err": rollback_err,
                     }
 
                 wifi_id = None if target_wifi_id else extract_resource_id(wifi_res)
@@ -3132,14 +3142,28 @@ class ToonRootGUI:
             self._refresh_cleanup_status()
 
             if partial_err:
+                rolled_back = bool(res.get("rolled_back"))
+                rollback_err = res.get("rollback_err")
                 self._set_step_state("unifi", "error")
-                self._append_log(f"UniFi Wi-Fi instellen mislukt (VLAN blijft bewaard voor opruimen): {partial_err}")
-                self.set_status("VLAN aangemaakt, maar Wi-Fi instellen mislukt.")
-                messagebox.showerror(
-                    "Gedeeltelijk mislukt",
-                    f"Het VLAN '{net_name}' (id={net_id}) is aangemaakt, maar de Wi-Fi '{ssid}' mislukte:\n\n"
-                    f"{partial_err}\n\nGebruik 'Opruimen' om het test-VLAN te verwijderen.",
-                )
+                if rolled_back:
+                    self._append_log(
+                        f"UniFi Wi-Fi instellen mislukt ({partial_err}) — test-VLAN '{net_name}' automatisch teruggedraaid (rollback)."
+                    )
+                    self.set_status("Wi-Fi instellen mislukt — test-VLAN automatisch teruggedraaid.")
+                    messagebox.showerror(
+                        "Aanmaken mislukt (teruggedraaid)",
+                        f"Het instellen van Wi-Fi '{ssid}' mislukte:\n\n{partial_err}\n\n"
+                        f"Het net aangemaakte test-VLAN '{net_name}' is direct automatisch verwijderd (rollback).",
+                    )
+                else:
+                    rb_note = f"\n\nAutomatisch terugdraaien van VLAN mislukte ook: {rollback_err}" if rollback_err else ""
+                    self._append_log(f"UniFi Wi-Fi instellen mislukt (VLAN blijft bewaard voor opruimen): {partial_err}")
+                    self.set_status("VLAN aangemaakt, maar Wi-Fi instellen mislukt.")
+                    messagebox.showerror(
+                        "Gedeeltelijk mislukt",
+                        f"Het VLAN '{net_name}' (id={net_id}) is aangemaakt, maar de Wi-Fi '{ssid}' mislukte:\n\n"
+                        f"{partial_err}{rb_note}\n\nGebruik 'Opruimen' om het test-VLAN te verwijderen.",
+                    )
                 return
 
             if isinstance(wifi_id, str) and wifi_id:
@@ -3235,13 +3259,34 @@ class ToonRootGUI:
             w_ids = removed.get("wifi_ids", [])
             rw_ids = removed.get("restored_wifi_ids", [])
             n_ids = removed.get("network_ids", [])
-            self.created_wifi_id = None
-            self.created_network_id = None
-            self.modified_wifi_snapshot = None
+            errs = [str(e) for e in (removed.get("errors") or [])]
+            rem_wifi = bool(removed.get("remaining_wifi"))
+            rem_net = bool(removed.get("remaining_network"))
+
+            if not rem_wifi:
+                self.created_wifi_id = None
+                self.modified_wifi_snapshot = None
+            if not rem_net:
+                self.created_network_id = None
+
             self._refresh_cleanup_status()
-            self._set_step_state("unifi", "pending")
             self._append_log(f"UniFi opgeruimd: herstelde Wi-Fi={rw_ids}, verwijderde Wi-Fi={w_ids}, Netwerken={n_ids}")
-            if w_ids or rw_ids or n_ids:
+            if errs:
+                for err in errs:
+                    self._append_log(f"[UniFi Cleanup Waarschuwing] {err}")
+                self._set_step_state("cleanup", "error")
+                self.set_status("Opruimen gedeeltelijk mislukt — bekijk melding.")
+                self.unifi_feedback_var.set("Let op: niet alle UniFi test-resources konden worden opgeruimd.")
+                if on_complete is None:
+                    messagebox.showwarning(
+                        "Gedeeltelijk opgeruimd",
+                        f"Herstelde Wi-Fi: {rw_ids or 'geen'}\n"
+                        f"Verwijderde Wi-Fi: {w_ids or 'geen'}\n"
+                        f"Verwijderde Netwerken: {n_ids or 'geen'}\n\n"
+                        "Meldingen:\n- " + "\n- ".join(errs),
+                    )
+            elif w_ids or rw_ids or n_ids:
+                self._set_step_state("unifi", "pending")
                 self._set_step_state("cleanup", "done")
                 self.set_status("Test VLAN opgeruimd / Wi-Fi hersteld op UniFi.")
                 self.unifi_feedback_var.set("Test-resources succesvol opgeruimd op UniFi.")
@@ -3252,6 +3297,7 @@ class ToonRootGUI:
                         f"- Verwijderde Wi-Fi ID's: {w_ids or 'geen'}\n- Verwijderde Netwerk ID's: {n_ids or 'geen'}",
                     )
             else:
+                self._set_step_state("unifi", "pending")
                 self.set_status("Geen overeenkomende test-resources gevonden om op te ruimen.")
                 if on_complete is None:
                     messagebox.showinfo("Niets gevonden", "Geen overeenkomende test-VLAN of Wi-Fi gevonden.")
@@ -3360,6 +3406,16 @@ class ToonRootGUI:
                 except Exception:
                     pass
                 stop_evt.wait(1.5)
+
+            if not stop_evt.is_set() and not self._is_closing:
+                self._append_log(
+                    f"Polling van {url} gestopt zonder eindmarkering (Toon is mogelijk al herstart). Controleer met 'Open SSH' op {toon_ip}."
+                )
+                self._safe_ui(
+                    lambda: self.set_status(
+                        f"Geen verdere log-updates op {toon_ip} — Toon is mogelijk al herstart; probeer SSH (root / toon)."
+                    )
+                )
 
         thr = threading.Thread(target=_poll, name="ToonLogPoller", daemon=True)
         self._log_poll_thread = thr

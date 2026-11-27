@@ -206,6 +206,18 @@ class UniFiClient:
 
         return resp
 
+    def _json_or_error(self, resp: requests.Response, method: str, path: str) -> Any:
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise UniFiAPIError(
+                f"Ongeldig JSON-antwoord van UniFi API bij {method} {path}: {exc}",
+                status_code=resp.status_code,
+                method=method,
+                url=self._url(path),
+                details=(resp.text or "")[:300],
+            ) from exc
+
     def _request(
         self,
         method: str,
@@ -238,7 +250,7 @@ class UniFiClient:
                 params=params,
                 timeout=20.0,
             )
-            payload = resp.json()
+            payload = self._json_or_error(resp, "GET", "/v1/hosts")
             if isinstance(payload, dict):
                 items = payload.get("data", [])
                 if isinstance(items, list):
@@ -265,7 +277,7 @@ class UniFiClient:
                 params={"offset": offset, "limit": limit},
                 timeout=10.0,
             )
-            data = resp.json()
+            data = self._json_or_error(resp, "GET", path)
             if isinstance(data, list):
                 results.extend(item for item in data if isinstance(item, dict))
                 break
@@ -687,53 +699,86 @@ class UniFiClient:
         ssid_name: str | None = None,
         vlan_name: str | None = None,
         restore_wifi: tuple[str, dict[str, Any]] | None = None,
-    ) -> dict[str, list[str]]:
+    ) -> dict[str, Any]:
         """Herstel eventueel aangepaste Wi-Fi, verwijder nieuwe test-Wi-Fi en test-VLAN."""
         removed_wifi: list[str] = []
         restored_wifi: list[str] = []
         removed_networks: list[str] = []
+        errors: list[str] = []
+        remaining_wifi = False
+        remaining_network = False
 
         if restore_wifi is not None:
             rw_id, snapshot = restore_wifi
             orig_freqs = snapshot.get("broadcastingFrequenciesGHz") or [2.4]
-            self.update_wifi_broadcast(
-                site_id,
-                rw_id,
-                str(snapshot.get("name") or ssid_name or "WiFi"),
-                passphrase=None,
-                frequencies_ghz=orig_freqs,
-                base_config=snapshot,
-                network_override=snapshot.get("network") if isinstance(snapshot.get("network"), dict) else {"type": "NATIVE"},
-                enabled=bool(snapshot.get("enabled", True)),
-            )
-            restored_wifi.append(rw_id)
+            try:
+                self.update_wifi_broadcast(
+                    site_id,
+                    rw_id,
+                    str(snapshot.get("name") or ssid_name or "WiFi"),
+                    passphrase=None,
+                    frequencies_ghz=orig_freqs,
+                    base_config=snapshot,
+                    network_override=snapshot.get("network") if isinstance(snapshot.get("network"), dict) else {"type": "NATIVE"},
+                    enabled=bool(snapshot.get("enabled", True)),
+                )
+                restored_wifi.append(rw_id)
+            except UniFiAPIError as exc:
+                if exc.status_code == 404:
+                    errors.append(f"Oorspronkelijke Wi-Fi '{rw_id}' bestaat niet meer op UniFi.")
+                else:
+                    remaining_wifi = True
+                    errors.append(f"Kon Wi-Fi '{rw_id}' niet herstellen: {exc}")
 
         target_wifi_ids: list[str] = [wifi_id] if wifi_id else []
         if not target_wifi_ids and restore_wifi is None and ssid_name:
-            for item in self.list_wifi_broadcasts(site_id):
-                if item.get("name") == ssid_name:
-                    item_id = extract_resource_id(item)
-                    if item_id:
-                        target_wifi_ids.append(item_id)
+            try:
+                for item in self.list_wifi_broadcasts(site_id):
+                    if item.get("name") == ssid_name:
+                        item_id = extract_resource_id(item)
+                        if item_id:
+                            target_wifi_ids.append(item_id)
+            except UniFiAPIError as exc:
+                errors.append(f"Kon test-Wi-Fi lijst niet opvragen: {exc}")
 
         for wid in target_wifi_ids:
-            self.delete_wifi_broadcast(site_id, wid)
-            removed_wifi.append(wid)
+            try:
+                self.delete_wifi_broadcast(site_id, wid)
+                removed_wifi.append(wid)
+            except UniFiAPIError as exc:
+                if exc.status_code == 404:
+                    removed_wifi.append(wid)
+                else:
+                    remaining_wifi = True
+                    errors.append(f"Kon test-Wi-Fi '{wid}' niet verwijderen: {exc}")
 
         target_net_ids: list[str] = [network_id] if network_id else []
         if not target_net_ids and vlan_name:
-            for item in self.list_networks(site_id):
-                if item.get("name") == vlan_name:
-                    item_id = extract_resource_id(item)
-                    if item_id:
-                        target_net_ids.append(item_id)
+            try:
+                for item in self.list_networks(site_id):
+                    if item.get("name") == vlan_name:
+                        item_id = extract_resource_id(item)
+                        if item_id:
+                            target_net_ids.append(item_id)
+            except UniFiAPIError as exc:
+                errors.append(f"Kon netwerklijst niet opvragen: {exc}")
 
         for nid in target_net_ids:
-            self.delete_network(site_id, nid)
-            removed_networks.append(nid)
+            try:
+                self.delete_network(site_id, nid)
+                removed_networks.append(nid)
+            except UniFiAPIError as exc:
+                if exc.status_code == 404:
+                    removed_networks.append(nid)
+                else:
+                    remaining_network = True
+                    errors.append(f"Kon test-VLAN '{nid}' niet verwijderen: {exc}")
 
         return {
             "wifi_ids": removed_wifi,
             "restored_wifi_ids": restored_wifi,
             "network_ids": removed_networks,
+            "errors": errors,
+            "remaining_wifi": remaining_wifi,
+            "remaining_network": remaining_network,
         }

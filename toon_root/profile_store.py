@@ -178,9 +178,17 @@ class SiteProfileStore:
         if parent:
             os.makedirs(parent, exist_ok=True)
         tmp_path = f"{self.path}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
-        os.replace(tmp_path, self.path)
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+            os.replace(tmp_path, self.path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
 
     def list_profile_names(self) -> list[str]:
         return sorted(self.profiles.keys(), key=str.casefold)

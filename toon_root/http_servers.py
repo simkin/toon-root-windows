@@ -657,7 +657,10 @@ class ToonRootRuntime:
                     return False, ""
                 if length == 0:
                     return True, ""
-                data = self.rfile.read(length)
+                try:
+                    data = self.rfile.read(length)
+                except OSError:
+                    return False, ""
                 return True, data.decode("utf-8", errors="replace")
 
             def _send_bytes(self, code: int, ctype: str, data: bytes) -> None:
