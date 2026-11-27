@@ -115,8 +115,13 @@ update_nxt_sensors() {
 
     TEMP=$(printf '%s/1000\n' "$RAW_T" | bc -l 2>/dev/null)
     HUM=$(printf '%s/1000\n' "$RAW_H" | bc -l 2>/dev/null)
-    CURTEMP=$(curl -Nks --connect-timeout 1 "http://localhost/happ_thermstat?action=getThermostatInfo" 2>/dev/null | cut -d, -f2 | cut -d: -f2)
-    [ -n "$CURTEMP" ] && CURTEMP=$(printf '%s/100\n' "$CURTEMP" | bc -l 2>/dev/null) || CURTEMP="$TEMP"
+    RAW_CURTEMP=$(curl -Nks --connect-timeout 1 "http://localhost/happ_thermstat?action=getThermostatInfo" 2>/dev/null | cut -d, -f2 | cut -d: -f2 | tr -cd '0-9')
+    if [ -n "$RAW_CURTEMP" ]; then
+        CURTEMP=$(printf '%s/100\n' "$RAW_CURTEMP" | bc -l 2>/dev/null)
+    else
+        CURTEMP="$TEMP"
+    fi
+    CURTEMP=${CURTEMP:-$TEMP}
 
     SOL=$(printf '(7.5*%s/(237.7+%s))\n' "$TEMP" "$TEMP" | bc -l 2>/dev/null)
     SOLCUR=$(printf '(7.5*%s/(237.7+%s))\n' "$CURTEMP" "$CURTEMP" | bc -l 2>/dev/null)
@@ -127,9 +132,10 @@ update_nxt_sensors() {
 
     TVOC=$([ -s /tmp/tvoc ] && tr -cd '0-9' < /tmp/tvoc || printf '0')
     ECO2=$([ -s /tmp/eco2 ] && tr -cd '0-9' < /tmp/eco2 || printf '0')
-    INTENSITY=${RAW_L:-0}
+    INTENSITY=$(printf '%s' "$RAW_L" | tr -cd '0-9')
     TVOC=${TVOC:-0}
     ECO2=${ECO2:-0}
+    INTENSITY=${INTENSITY:-0}
 
     mkdir -p /qmf/www/tsc
     printf '{"temperature":%.1f, "humidity":%.1f, "tvoc":%d, "eco2":%d, "intensity":%d}\n' \

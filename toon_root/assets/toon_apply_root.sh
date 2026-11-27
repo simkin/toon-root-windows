@@ -24,7 +24,7 @@ detect_arch_and_version() {
     else
         ARCH="qb2"
     fi
-    RUNNINGVERSION=$(opkg list-installed "base-${ARCH}-*" 2>/dev/null | sed -n -r "s/^base-${ARCH}-[a-z]{3}[ \t]+-[ \t]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p" | head -n 1)
+    RUNNINGVERSION=$(opkg list-installed "base-${ARCH}-*" 2>/dev/null | sed -n -r 's/.* - ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n 1)
     VERS_MAJOR=$(printf '%s' "$RUNNINGVERSION" | cut -d. -f1)
     VERS_MINOR=$(printf '%s' "$RUNNINGVERSION" | cut -d. -f2)
     VERS_MAJOR=${VERS_MAJOR:-0}
@@ -76,6 +76,8 @@ install_dropbear_and_password() {
     fi
 
     /etc/init.d/iptables restart >> "$LOG_FILE" 2>&1
+    iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1
+    iptables -I INPUT -p tcp --dport 22 -j ACCEPT >/dev/null 2>&1
     /etc/init.d/dropbear start >> "$LOG_FILE" 2>&1
     log_msg "SSH (dropbear) started — login: root / password: toon"
 }
@@ -85,8 +87,10 @@ patch_timeserver_and_hosts() {
         cp /etc/chrony.conf "${BACKUP_DIR}/chrony.conf.bak" 2>/dev/null
         sed -i '/^#server time\.quby\.nl/d; /^#initstepslew .* time\.quby\.nl/d' /etc/chrony.conf
         sed -i '/^bindaddress/d; /^bindcmdaddress/d' /etc/chrony.conf
-        sed -i 's~^server time\(-iot\.hub\.quby\.com\|\.quby\.nl\) minpoll 8~#replaced by toon-root\nserver 0.nl.pool.ntp.org minpoll 8\nserver 1.nl.pool.ntp.org minpoll 8\nserver 2.nl.pool.ntp.org minpoll 8\nserver 3.nl.pool.ntp.org minpoll 8~g' /etc/chrony.conf
-        sed -i 's~^initstepslew .* \(time\.quby\.nl\|time-iot\.hub\.quby\.com\)~#replaced by toon-root\ninitstepslew 30 0.nl.pool.ntp.org\ninitstepslew 30 1.nl.pool.ntp.org\ninitstepslew 30 2.nl.pool.ntp.org\ninitstepslew 30 3.nl.pool.ntp.org~g' /etc/chrony.conf
+        sed -i 's~^server time\.quby\.nl minpoll 8~#replaced by toon-root\nserver 0.nl.pool.ntp.org minpoll 8\nserver 1.nl.pool.ntp.org minpoll 8\nserver 2.nl.pool.ntp.org minpoll 8\nserver 3.nl.pool.ntp.org minpoll 8~g' /etc/chrony.conf
+        sed -i 's~^server time-iot\.hub\.quby\.com minpoll 8~#replaced by toon-root\nserver 0.nl.pool.ntp.org minpoll 8\nserver 1.nl.pool.ntp.org minpoll 8\nserver 2.nl.pool.ntp.org minpoll 8\nserver 3.nl.pool.ntp.org minpoll 8~g' /etc/chrony.conf
+        sed -i 's~^initstepslew .* time\.quby\.nl~#replaced by toon-root\ninitstepslew 30 0.nl.pool.ntp.org\ninitstepslew 30 1.nl.pool.ntp.org\ninitstepslew 30 2.nl.pool.ntp.org\ninitstepslew 30 3.nl.pool.ntp.org~g' /etc/chrony.conf
+        sed -i 's~^initstepslew .* time-iot\.hub\.quby\.com~#replaced by toon-root\ninitstepslew 30 0.nl.pool.ntp.org\ninitstepslew 30 1.nl.pool.ntp.org\ninitstepslew 30 2.nl.pool.ntp.org\ninitstepslew 30 3.nl.pool.ntp.org~g' /etc/chrony.conf
     fi
 
     cp /etc/hosts "${BACKUP_DIR}/hosts.bak" 2>/dev/null

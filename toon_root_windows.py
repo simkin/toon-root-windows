@@ -1,4 +1,4 @@
-"""Startpunt voor de Toon v1 Root Assistent op Windows."""
+"""Startpunt voor de Toon 1 & 2 Root Assistent op Windows."""
 
 from __future__ import annotations
 

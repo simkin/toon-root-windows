@@ -1501,30 +1501,11 @@ class ToonRootGUI:
 
         dlg = tk.Toplevel(self.root)
         dlg.title("DNS & Poorten Hulp")
-        dlg.geometry("700x480")
+        dlg.geometry("720x520")
         dlg.transient(self.root)
 
-        summary_box = tk.Text(
-            dlg,
-            wrap="word",
-            bg="#f8fafc",
-            fg="#0f172a",
-            font=("Segoe UI", 10),
-            padx=12,
-            pady=10,
-            highlightthickness=1,
-            highlightbackground="#cbd5e1",
-        )
-        summary_box.tag_configure("heading", font=("Segoe UI", 11, "bold"), foreground="#0f172a")
-        summary_box.tag_configure("tech", font=("Consolas", 9), foreground="#334155")
-        summary_box.insert("1.0", verdict + "\n\n", "heading")
-        summary_box.insert("end", "Technische details (alleen nodig bij verder uitzoeken):\n", "heading")
-        summary_box.insert("end", "\n".join(tech_lines), "tech")
-        self._make_text_readonly_copyable(summary_box)
-        summary_box.pack(fill="both", expand=True, padx=10, pady=(10, 6))
-
-        btns = ttk.Frame(dlg, padding=10)
-        btns.pack(fill="x")
+        btns = ttk.Frame(dlg, padding=(10, 6, 10, 10))
+        btns.pack(fill="x", side="bottom")
         if not is_admin:
             ttk.Button(
                 btns,
@@ -1541,7 +1522,27 @@ class ToonRootGUI:
                 self.set_status("Poort-rapport gekopieerd naar klembord."),
             ),
         ).pack(side="left")
-        ttk.Button(btns, text="Sluiten", command=dlg.destroy).pack(side="right")
+        ttk.Button(btns, text="Sluiten", command=dlg.destroy, style="Primary.TButton").pack(side="right")
+
+        summary_box = scrolledtext.ScrolledText(
+            dlg,
+            wrap="word",
+            height=12,
+            bg="#f8fafc",
+            fg="#0f172a",
+            font=("Segoe UI", 10),
+            padx=12,
+            pady=10,
+            highlightthickness=1,
+            highlightbackground="#cbd5e1",
+        )
+        summary_box.tag_configure("heading", font=("Segoe UI", 11, "bold"), foreground="#0f172a")
+        summary_box.tag_configure("tech", font=("Consolas", 9), foreground="#334155")
+        summary_box.insert("1.0", verdict + "\n\n", "heading")
+        summary_box.insert("end", "Technische details (alleen nodig bij verder uitzoeken):\n", "heading")
+        summary_box.insert("end", "\n".join(tech_lines), "tech")
+        self._make_text_readonly_copyable(summary_box)
+        summary_box.pack(fill="both", expand=True, padx=10, pady=(10, 4))
 
     def _add_firewall_rules(self, *, ask_confirm: bool = True, refresh_after: bool = True) -> bool:
         if os.name != "nt":
@@ -2229,19 +2230,9 @@ class ToonRootGUI:
     def _show_activation_recovery_help(self) -> None:
         dlg = tk.Toplevel(self.root)
         dlg.title("Toon 1 & 2 Activatie / Recovery Stappen")
-        dlg.geometry("700x520")
+        dlg.geometry("720x540")
         dlg.transient(self.root)
 
-        txt = scrolledtext.ScrolledText(
-            dlg,
-            wrap="word",
-            bg="#ffffff",
-            fg="#0f172a",
-            font=("Segoe UI", 10),
-            padx=12,
-            pady=10,
-        )
-        txt.pack(fill="both", expand=True, padx=10, pady=(10, 6))
         help_body = (
             "1. Al-geactiveerde Toon (Toon 1 of Toon 2)\n"
             "• Verbind Toon met de test-Wi-Fi (of herstart Toon via Instellingen -> Software -> Herstart).\n"
@@ -2265,11 +2256,9 @@ class ToonRootGUI:
             "4. Na het rooten (SSH)\n"
             "• Gebruikersnaam: root  |  Wachtwoord: toon\n"
         )
-        txt.insert("1.0", help_body)
-        txt.configure(state="disabled")
 
-        btns = ttk.Frame(dlg, padding=10)
-        btns.pack(fill="x")
+        btns = ttk.Frame(dlg, padding=(10, 6, 10, 10))
+        btns.pack(fill="x", side="bottom")
         ttk.Button(
             btns,
             text="Kopieer uitleg",
@@ -2281,21 +2270,39 @@ class ToonRootGUI:
         ).pack(side="left")
         ttk.Button(btns, text="Sluiten", command=dlg.destroy, style="Primary.TButton").pack(side="right")
 
+        txt = scrolledtext.ScrolledText(
+            dlg,
+            wrap="word",
+            height=12,
+            bg="#ffffff",
+            fg="#0f172a",
+            font=("Segoe UI", 10),
+            padx=12,
+            pady=10,
+        )
+        txt.insert("1.0", help_body)
+        self._make_text_readonly_copyable(txt)
+        txt.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+
     def _show_credits(self) -> None:
         dlg = tk.Toplevel(self.root)
         dlg.title("Credits & Bronnen")
-        dlg.geometry("680x360")
+        dlg.geometry("720x420")
         dlg.transient(self.root)
 
         wrap = ttk.Frame(dlg, padding=14)
         wrap.pack(fill="both", expand=True)
 
+        ttk.Button(wrap, text="Sluiten", command=dlg.destroy, style="Primary.TButton").pack(
+            side="bottom", anchor="e", pady=(6, 0)
+        )
+
         ttk.Label(
             wrap,
             text="Toon 1 & 2 Root Assistent is geïnspireerd op en gebruikt componenten/pakketten uit de volgende community-projecten:",
-            wraplength=630,
+            wraplength=670,
             font=("Segoe UI", 10, "bold"),
-        ).pack(anchor="w", pady=(0, 10))
+        ).pack(anchor="w", pady=(0, 8))
 
         for title, url in CREDITS_REPOS:
             card = ttk.LabelFrame(wrap, text=title, padding=8)
@@ -2315,11 +2322,9 @@ class ToonRootGUI:
         ttk.Label(
             wrap,
             text="Zelfgeschreven root-scripts in toon_root/assets/ (toon_apply_root.sh & tsc_helper.sh); gebundelde pakketten: dropbear (qb2 & nxt), toonstore en cacert.pem.",
-            wraplength=630,
+            wraplength=670,
             foreground="#475569",
-        ).pack(anchor="w", pady=(10, 8))
-
-        ttk.Button(wrap, text="Sluiten", command=dlg.destroy, style="Primary.TButton").pack(anchor="e")
+        ).pack(anchor="w", pady=(8, 4))
 
     def _selected_console_id(self) -> str | None:
         if self.conn_mode_var.get() != "cloud":
