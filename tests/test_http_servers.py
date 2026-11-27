@@ -75,35 +75,32 @@ class HttpServersTests(unittest.TestCase):
         self.assertIn("<Version>99.99.99</Version>", data.decode("utf-8"))
 
         # 6. Payload endpoint (CRLF -> LF en __PAYLOAD_BASE_URL__ substitutie)
-        runtime.payload_cmd = f"#!/bin/sh\r\ncurl {PAYLOAD_BASE_URL_TOKEN}/assets/update-rooted.sh\r\n"
+        runtime.payload_cmd = f"#!/bin/sh\r\ncurl {PAYLOAD_BASE_URL_TOKEN}/assets/toon_apply_root.sh\r\n"
         code, ctype, data = runtime.dispatch_payload("/payload.sh", "192.168.99.77")
         self.assertEqual(code, 200)
         self.assertIn("text/x-shellscript", ctype)
         rendered = data.decode("utf-8")
         self.assertNotIn("\r", rendered)
-        self.assertIn("http://192.168.99.10:8081/assets/update-rooted.sh", rendered)
+        self.assertIn("http://192.168.99.10:8081/assets/toon_apply_root.sh", rendered)
         self.assertTrue(runtime.payload_delivered)
 
-        # 7. Gebundelde assets (dropbear, update-rooted.sh, tsc, toonstore, cacert) en path-traversal blokkade
+        # 7. Gebundelde assets (dropbear, toon_apply_root.sh, tsc_helper.sh, toonstore, cacert) en path-traversal blokkade
         asset_bytes: dict[str, bytes] = {}
         for asset_name in BUNDLED_ASSETS:
             acode, actype, adata = runtime.dispatch_payload(f"/assets/{asset_name}", "192.168.99.77")
             self.assertEqual(acode, 200, msg=f"Asset ontbreekt: {asset_name}")
             self.assertGreater(len(adata), 2, msg=f"Asset te klein: {asset_name}")
             asset_bytes[asset_name] = adata
-            if asset_name.endswith(".sh") or asset_name == "tsc":
+            if asset_name.endswith(".sh"):
                 self.assertIn("text/x-shellscript", actype)
                 self.assertNotIn(b"\r", adata)
+                text_sh = adata.decode("utf-8")
+                self.assertTrue(text_sh.startswith("#!/bin/sh\n"))
+                self.assertNotIn("[[", text_sh)
 
-        self.assertIn("TOON_LOCAL_ASSETS_URL", asset_bytes["update-rooted.sh"].decode("utf-8"))
-        self.assertEqual(
-            hashlib.md5(asset_bytes["tsc"]).hexdigest(),
-            asset_bytes["tsc.md5"].decode("utf-8").strip().split()[0],
-        )
-        self.assertEqual(
-            hashlib.sha256(asset_bytes["cacert.pem"]).hexdigest(),
-            asset_bytes["cacert.pem.sha256"].decode("utf-8").strip().split()[0],
-        )
+        self.assertIn("tsc_helper.sh", asset_bytes["toon_apply_root.sh"].decode("utf-8"))
+        self.assertIn("update_nxt_sensors", asset_bytes["tsc_helper.sh"].decode("utf-8"))
+        self.assertIn(b"BEGIN CERTIFICATE", asset_bytes["cacert.pem"])
 
         # Firmware resources-<arch>-<ver>.zip cache/proxy test + ongeldige bestandsnamen blokkeren
         with tempfile.TemporaryDirectory() as tmpdir, patch(

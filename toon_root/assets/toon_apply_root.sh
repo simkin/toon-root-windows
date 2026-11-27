@@ -1,0 +1,267 @@
+#!/bin/sh
+# Self-authored Toon 1 (qb2) & Toon 2 (nxt) root + configuration script.
+# Strict POSIX sh syntax for BusyBox compatibility.
+
+LOG_FILE="/qmf/www/rsrc/log"
+BACKUP_DIR="/root/toon_root_backup"
+ASSET_BASE_URL="${1:-${TOON_LOCAL_ASSETS_URL:-}}"
+ROOT_PASS_HASH="FTR0zlZvsHEF2" # crypt hash for password 'toon'
+
+log_msg() {
+    printf '%s\n' "$1" >> "$LOG_FILE"
+}
+
+notify_ui() {
+    if [ -x /qmf/bin/bxt ]; then
+        /qmf/bin/bxt -d :happ_usermsg -s Notification -n CreateNotification \
+            -a type -v task -a subType -v notify -a text -v "$1" >/dev/null 2>&1
+    fi
+}
+
+detect_arch_and_version() {
+    if grep -q "nxt" /etc/opkg/arch.conf 2>/dev/null; then
+        ARCH="nxt"
+    else
+        ARCH="qb2"
+    fi
+    RUNNINGVERSION=$(opkg list-installed "base-${ARCH}-*" 2>/dev/null | sed -n -r "s/^base-${ARCH}-[a-z]{3}[ \t]+-[ \t]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p" | head -n 1)
+    VERS_MAJOR=$(printf '%s' "$RUNNINGVERSION" | cut -d. -f1)
+    VERS_MINOR=$(printf '%s' "$RUNNINGVERSION" | cut -d. -f2)
+    VERS_MAJOR=${VERS_MAJOR:-0}
+    VERS_MINOR=${VERS_MINOR:-0}
+    log_msg "Detected device: arch=${ARCH}, firmware=${RUNNINGVERSION:-unknown}"
+}
+
+open_initial_firewall() {
+    iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1
+    iptables -I INPUT -p tcp --dport 22 -j ACCEPT >/dev/null 2>&1
+    if [ -f /etc/default/iptables.conf ]; then
+        cp /etc/default/iptables.conf "${BACKUP_DIR}/iptables.conf.bak" 2>/dev/null
+        sed -i 's/^#-A/-A/' /etc/default/iptables.conf >> "$LOG_FILE" 2>&1
+    fi
+    if [ -d /etc/rcS.d ] && [ ! -f /etc/rcS.d/S39fixiptables ]; then
+        cat <<'EOF' > /etc/rcS.d/S39fixiptables
+#!/bin/sh
+sed -i '/-A INPUT -j HCB-INPUT/a\#allow local input for rooted Toon\n-I INPUT -j ACCEPT' /etc/default/iptables.conf 2>/dev/null
+EOF
+        chmod +x /etc/rcS.d/S39fixiptables 2>/dev/null
+    fi
+}
+
+install_dropbear_and_password() {
+    cp /etc/passwd "${BACKUP_DIR}/passwd.bak" 2>/dev/null
+    [ -f /etc/shadow ] && cp /etc/shadow "${BACKUP_DIR}/shadow.bak" 2>/dev/null
+
+    if [ "$ARCH" = "nxt" ]; then
+        IPK_NAME="dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk"
+        TARGET_AUTH="/etc/shadow"
+    else
+        IPK_NAME="dropbear_2015.71-r0_qb2.ipk"
+        TARGET_AUTH="/etc/passwd"
+    fi
+
+    if [ -n "$ASSET_BASE_URL" ]; then
+        log_msg "Downloading ${IPK_NAME} from ${ASSET_BASE_URL}..."
+        curl -fNks --connect-timeout 3 --max-time 30 "${ASSET_BASE_URL}/${IPK_NAME}" -o "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1
+        if [ -s "/tmp/${IPK_NAME}" ]; then
+            opkg install "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1
+            rm -f "/tmp/${IPK_NAME}"
+        else
+            log_msg "[WARN] Failed to fetch ${IPK_NAME}"
+        fi
+    fi
+
+    if [ -f "$TARGET_AUTH" ]; then
+        sed -i "s#^root:[^:]*:#root:${ROOT_PASS_HASH}:#" "$TARGET_AUTH"
+    fi
+
+    /etc/init.d/iptables restart >> "$LOG_FILE" 2>&1
+    /etc/init.d/dropbear start >> "$LOG_FILE" 2>&1
+    log_msg "SSH (dropbear) started — login: root / password: toon"
+}
+
+patch_timeserver_and_hosts() {
+    if [ -f /etc/chrony.conf ]; then
+        cp /etc/chrony.conf "${BACKUP_DIR}/chrony.conf.bak" 2>/dev/null
+        sed -i '/^#server time\.quby\.nl/d; /^#initstepslew .* time\.quby\.nl/d' /etc/chrony.conf
+        sed -i '/^bindaddress/d; /^bindcmdaddress/d' /etc/chrony.conf
+        sed -i 's~^server time\(-iot\.hub\.quby\.com\|\.quby\.nl\) minpoll 8~#replaced by toon-root\nserver 0.nl.pool.ntp.org minpoll 8\nserver 1.nl.pool.ntp.org minpoll 8\nserver 2.nl.pool.ntp.org minpoll 8\nserver 3.nl.pool.ntp.org minpoll 8~g' /etc/chrony.conf
+        sed -i 's~^initstepslew .* \(time\.quby\.nl\|time-iot\.hub\.quby\.com\)~#replaced by toon-root\ninitstepslew 30 0.nl.pool.ntp.org\ninitstepslew 30 1.nl.pool.ntp.org\ninitstepslew 30 2.nl.pool.ntp.org\ninitstepslew 30 3.nl.pool.ntp.org~g' /etc/chrony.conf
+    fi
+
+    cp /etc/hosts "${BACKUP_DIR}/hosts.bak" 2>/dev/null
+    sed -i '/ping\.quby\.nl/d; /api\.quby\.io/d' /etc/hosts
+    printf '127.0.0.1    ping.quby.nl\n127.0.0.1    api.quby.io\n' >> /etc/hosts
+    if ! grep -q "127\.0\.0\.1.*localhost" /etc/hosts 2>/dev/null; then
+        printf '127.0.0.1\tlocalhost.localdomain\tlocalhost\t%s\n' "${HOSTNAME:-toon}" >> /etc/hosts
+    fi
+
+    if [ "$ARCH" = "nxt" ]; then
+        mount -o remount,rw /mnt/persist/ >/dev/null 2>&1
+        touch /mnt/persist/udhcpc-skip-prepend-google-pub-dns 2>/dev/null
+        mount -o remount,ro /mnt/persist/ >/dev/null 2>&1
+    else
+        mkdir -p /mnt/persist 2>/dev/null
+        touch /mnt/persist/udhcpc-skip-prepend-google-pub-dns 2>/dev/null
+    fi
+}
+
+disable_quby_vpn_and_telemetry() {
+    if [ -f /etc/inittab ]; then
+        cp /etc/inittab "${BACKUP_DIR}/inittab.bak" 2>/dev/null
+        sed -i 's~^#*ovpn:235~#ovpn:235~g' /etc/inittab
+    fi
+
+    if [ -f /qmf/var/hcb_bxtproxy-oidcIdToken.json ]; then
+        rm -f /qmf/var/hcb_bxtproxy-oidcIdToken.json
+        killall -9 hcb_bxtproxy >/dev/null 2>&1
+    fi
+
+    CFG_SCSYNC="/qmf/config/config_happ_scsync.xml"
+    if [ -f "$CFG_SCSYNC" ]; then
+        cp "$CFG_SCSYNC" "${BACKUP_DIR}/config_happ_scsync.xml.bak" 2>/dev/null
+        sed -i 's~Standalone~Toon~g' "$CFG_SCSYNC"
+        sed -i 's~<activated>0</activated>~<activated>1</activated>~g' "$CFG_SCSYNC"
+        sed -i 's~<wizardDone>0</wizardDone>~<wizardDone>1</wizardDone>~g' "$CFG_SCSYNC"
+        sed -i 's~<SoftwareUpdates>0</SoftwareUpdates>~<SoftwareUpdates>1</SoftwareUpdates>~g' "$CFG_SCSYNC"
+        sed -i 's~<ElectricityDisplay>0</ElectricityDisplay>~<ElectricityDisplay>1</ElectricityDisplay>~g' "$CFG_SCSYNC"
+        sed -i 's~<GasDisplay>0</GasDisplay>~<GasDisplay>1</GasDisplay>~g' "$CFG_SCSYNC"
+        sed -i 's~<EndDate>[^<]*</EndDate>~<EndDate>-1</EndDate>~g' "$CFG_SCSYNC"
+        if [ "$ARCH" = "nxt" ] && ! tr -d ' \t\r\n' < "$CFG_SCSYNC" | grep -q "<feature>displayAutoBrightness"; then
+            sed -i 's~</features>~<feature>displayAutoBrightness</feature></features>~' "$CFG_SCSYNC"
+        fi
+    fi
+
+    TENANT_XML="/HCBv2/etc/qmf_tenant.xml"
+    [ -L "$TENANT_XML" ] && TENANT_XML="/qmf/var/tenantdir/qmf_tenant.xml"
+    if [ -f "$TENANT_XML" ]; then
+        sed -i '/datalab\.toon\.eu/d; /bd\.toon\.eu/d; /quby\.count\.ly/d' "$TENANT_XML"
+    fi
+
+    [ -f /HCBv2/etc/qmf_release.xml ] && sed -i 's/<enforceWhitelist>1/<enforceWhitelist>0/' /HCBv2/etc/qmf_release.xml
+
+    TENANT_JSON="/HCBv2/qml/config/TenantSettings.json"
+    [ -L "$TENANT_JSON" ] && TENANT_JSON="/qmf/var/tenantdir/TenantSettings.json"
+    if [ -f "$TENANT_JSON" ]; then
+        cp -L /HCBv2/qml/config/TenantSettings.json "${BACKUP_DIR}/TenantSettings.json.bak" 2>/dev/null
+        for key in appBenchmarkEnabled appCustomerServiceEnabled appBoilerMonitorEnabled appWhatIsNewEnabled appWhatIsToonEnabled appStatusUsageEnabled appUpsellEnabled appHeatingOverviewEnabled; do
+            sed -i "s/\"${key}\" *: true/\"${key}\": false/g" "$TENANT_JSON"
+        done
+        sed -i 's/"appWeather" *: "weather\(Int\)\{0,1\}"/"appWeather": ""/g' "$TENANT_JSON"
+        sed -i 's/"nl_NL"$/"nl_NL","en_GB"/' "$TENANT_JSON"
+        sed -i 's/<feature>boilerMonitoring<\/feature>//g; s/<feature>wasteChecker<\/feature>//g' "$TENANT_JSON"
+    fi
+
+    rm -f /HCBv2/etc/start.d/happ_weather /HCBv2/etc/start.d/happ_kpi /HCBv2/etc/start.d/hcb_log
+    if [ -f /HCBv2/etc/qmf_hardware.xml ]; then
+        sed -i '/happ_kpi/d; /happ_weather/d' /HCBv2/etc/qmf_hardware.xml
+    fi
+
+    if [ "$ARCH" = "qb2" ] && [ -f /etc/init.d/samba ] && ! grep -q "do not start nmbd" /etc/init.d/samba; then
+        sed -i '/CONFIG_FILE/a\\n# do not start nmbd on Toon 1\nexit 0' /etc/init.d/samba
+    fi
+
+    if [ "$ARCH" = "nxt" ] && [ -d /etc/udhcpc.d ]; then
+        printf '#!/bin/sh\n/sbin/wl PM 0 2>/dev/null\n' > /etc/udhcpc.d/90tsc
+        chmod +x /etc/udhcpc.d/90tsc
+    fi
+}
+
+patch_lighttpd_and_certs() {
+    LIGHTTPD_CONF="/qmf/etc/lighttpd/lighttpd.conf"
+    if [ -f "$LIGHTTPD_CONF" ] && ! grep -q '"sensors"' "$LIGHTTPD_CONF"; then
+        cp "$LIGHTTPD_CONF" "${LIGHTTPD_CONF}.backup" 2>/dev/null
+        sed -i '/"\.tar\.bz2"/a\  ".json" => "application/json",\n  "sensors" => "application/json",' "$LIGHTTPD_CONF"
+    fi
+
+    if [ -n "$ASSET_BASE_URL" ]; then
+        mkdir -p /usr/local/share/ca-certificates
+        if curl -fNks --connect-timeout 3 --max-time 15 "${ASSET_BASE_URL}/cacert.pem" -o /tmp/mozilla.crt; then
+            if [ -s /tmp/mozilla.crt ]; then
+                mv -f /tmp/mozilla.crt /usr/local/share/ca-certificates/mozilla.crt
+                /usr/sbin/update-ca-certificates >> "$LOG_FILE" 2>&1
+                log_msg "Updated CA certificate store from local bundle"
+            fi
+        fi
+    fi
+}
+
+install_ui_mods_and_toonstore() {
+    if [ "$VERS_MAJOR" -gt 4 ] || { [ "$VERS_MAJOR" -eq 4 ] && [ "$VERS_MINOR" -ge 16 ]; }; then
+        if [ -n "$ASSET_BASE_URL" ] && [ -n "$RUNNINGVERSION" ]; then
+            ZIP_NAME="resources-${ARCH}-${RUNNINGVERSION}.zip"
+            log_msg "Checking firmware UI mod ${ZIP_NAME}..."
+            if curl -fNks --connect-timeout 3 --max-time 25 "${ASSET_BASE_URL}/${ZIP_NAME}" -o "/tmp/${ZIP_NAME}" && unzip -tq "/tmp/${ZIP_NAME}" >/dev/null 2>&1; then
+                [ -f /qmf/qml/resources-static-base.rcc ] && cp /qmf/qml/resources-static-base.rcc /qmf/qml/resources-static-base.rcc.backup
+                [ -f /qmf/qml/resources-static-ebl.rcc ] && cp /qmf/qml/resources-static-ebl.rcc /qmf/qml/resources-static-ebl.rcc.backup
+                unzip -oq "/tmp/${ZIP_NAME}" -d /qmf/qml >> "$LOG_FILE" 2>&1
+                rm -f "/tmp/${ZIP_NAME}"
+                log_msg "Installed UI mod ${ZIP_NAME}"
+            else
+                log_msg "[INFO] No UI mod zip available for ${ARCH}-${RUNNINGVERSION} (SSH/root still works)"
+            fi
+        fi
+    else
+        INET_QML="/HCBv2/qml/apps/internetSettings/InternetSettingsApp.qml"
+        if [ -f "$INET_QML" ] && ! grep -q "smStatus = _ST_TUNNEL;" "$INET_QML"; then
+            sed -i '/smStatus = parseInt(statemachine)/a\  if ( smStatus == _ST_INTERNET ) { smStatus = _ST_TUNNEL; }' "$INET_QML"
+        fi
+        NOTIF_QML="/qmf/qml/qb/notifications/NotificationBar.qml"
+        if [ -f "$NOTIF_QML" ] && ! grep -q "removeByTypeSubType(\"error\",\"network\")" "$NOTIF_QML"; then
+            sed -i '/function show/a\ // hide network errors on rooted toon\nnotifications.removeByTypeSubType("error","network");' "$NOTIF_QML"
+        fi
+    fi
+
+    if [ "$VERS_MAJOR" -gt 4 ] && [ -n "$ASSET_BASE_URL" ]; then
+        VER=$(curl -fNks --connect-timeout 3 --max-time 6 "${ASSET_BASE_URL}/toonstore-version.txt" | tr -d '\r\n')
+        if [ -n "$VER" ]; then
+            rm -rf /tmp/toonstore-install
+            mkdir -p /tmp/toonstore-install
+            if curl -fNks --connect-timeout 3 --max-time 20 "${ASSET_BASE_URL}/toonstore.tar.gz" -o /tmp/toonstore-install/toonstore.tar.gz && tar -xzf /tmp/toonstore-install/toonstore.tar.gz -C /tmp/toonstore-install; then
+                opkg list-installed toonstore | grep -q toonstore && opkg remove toonstore >> "$LOG_FILE" 2>&1
+                rm -rf /qmf/qml/apps/toonstore*
+                APPDIR=$(find /tmp/toonstore-install -mindepth 1 -maxdepth 1 -type d | head -n 1)
+                if [ -n "$APPDIR" ]; then
+                    mv "$APPDIR" "/qmf/qml/apps/toonstore-${VER}"
+                    ln -s "/qmf/qml/apps/toonstore-${VER}" /qmf/qml/apps/toonstore
+                    log_msg "Installed bundled ToonStore ${VER}"
+                fi
+            fi
+            rm -rf /tmp/toonstore-install
+        fi
+    fi
+}
+
+install_tsc_helper() {
+    if [ -n "$ASSET_BASE_URL" ]; then
+        if curl -fNks --connect-timeout 3 --max-time 15 "${ASSET_BASE_URL}/tsc_helper.sh" -o /usr/bin/tsc.new && [ -s /usr/bin/tsc.new ]; then
+            mv -f /usr/bin/tsc.new /usr/bin/tsc
+            chmod +x /usr/bin/tsc
+            if [ -f /etc/inittab ] && ! grep -q "^tscs:" /etc/inittab; then
+                sed -i '/qtqt/a\tscs:245:respawn:/usr/bin/tsc >/var/log/tsc 2>&1' /etc/inittab
+            fi
+            init q >/dev/null 2>&1
+            log_msg "Installed self-authored /usr/bin/tsc helper daemon"
+        fi
+    fi
+}
+
+# --- Main ---
+mkdir -p "$BACKUP_DIR" /qmf/www/rsrc /mnt/data/tsc/appData
+printf 'Rooting your Toon (self-contained)\n' > "$LOG_FILE"
+notify_ui "Rooting your Toon - please wait"
+
+detect_arch_and_version
+open_initial_firewall
+install_dropbear_and_password
+patch_timeserver_and_hosts
+disable_quby_vpn_and_telemetry
+patch_lighttpd_and_certs
+install_ui_mods_and_toonstore
+install_tsc_helper
+
+log_msg "Your Toon is rooted, username: root ; password: toon"
+log_msg "Finished fixing files!"
+log_msg "### Reached End Of Job ###"
+sync
+killall -9 qt-gui >/dev/null 2>&1

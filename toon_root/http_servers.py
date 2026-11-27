@@ -29,13 +29,11 @@ RESOURCE_UPSTREAM_BASE = "https://raw.githubusercontent.com/ToonSoftwareCollecti
 BUNDLED_ASSETS: dict[str, str] = {
     "dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk": "application/octet-stream",
     "dropbear_2015.71-r0_qb2.ipk": "application/octet-stream",
-    "update-rooted.sh": "text/x-shellscript; charset=utf-8",
-    "tsc": "text/x-shellscript; charset=utf-8",
-    "tsc.md5": "text/plain; charset=utf-8",
+    "toon_apply_root.sh": "text/x-shellscript; charset=utf-8",
+    "tsc_helper.sh": "text/x-shellscript; charset=utf-8",
     "toonstore.tar.gz": "application/gzip",
     "toonstore-version.txt": "text/plain; charset=utf-8",
     "cacert.pem": "application/x-pem-file",
-    "cacert.pem.sha256": "text/plain; charset=utf-8",
 }
 
 
@@ -263,7 +261,7 @@ class ToonRootRuntime:
                 data = asset_path.read_bytes()
             except OSError:
                 return 500, "text/plain; charset=utf-8", b"Asset Read Error", asset_name
-            if asset_name.endswith(".sh") or asset_name == "tsc":
+            if asset_name.endswith(".sh"):
                 text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
                 data = text.encode("utf-8")
             return 200, ctype, data, asset_name

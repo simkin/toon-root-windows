@@ -64,48 +64,18 @@ DEFAULT_TEST_PAYLOAD = (
 
 SELF_CONTAINED_ROOT_PAYLOAD = (
     "#!/bin/sh\n"
-    "iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null\n"
-    "/qmf/bin/bxt -d :happ_usermsg -s Notification -n CreateNotification "
-    "-a type -v task -a subType -v notify -a text -v \"Rooting your Toon - please wait\" 2>/dev/null >/dev/null\n"
-    "echo \"Rooting your Toon (self-contained)\" > /qmf/www/rsrc/log\n"
-    "echo \"Patching firewall\" >> /qmf/www/rsrc/log\n"
-    "sed -i 's/^#-A/-A/' /etc/default/iptables.conf >> /qmf/www/rsrc/log 2>&1\n"
-    "if grep -q nxt /etc/opkg/arch.conf 2>/dev/null; then\n"
-    "  echo \"Detected Toon 2 (NXT), installing dropbear from "
+    "iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1\n"
+    "mkdir -p /qmf/www/rsrc\n"
+    "echo \"Downloading toon_apply_root.sh from "
     + PAYLOAD_BASE_URL_TOKEN
-    + "\" >> /qmf/www/rsrc/log\n"
-    "  curl -Nks "
+    + "...\" > /qmf/www/rsrc/log\n"
+    "curl -fNks --connect-timeout 3 --max-time 20 "
     + PAYLOAD_BASE_URL_TOKEN
-    + "/assets/dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk -o /tmp/dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk >> /qmf/www/rsrc/log 2>&1\n"
-    "  opkg install /tmp/dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk >> /qmf/www/rsrc/log 2>&1\n"
-    "  sed -i 's/root:DISABLED/root:FTR0zlZvsHEF2/' /etc/shadow\n"
-    "else\n"
-    "  echo \"Detected Toon 1 (QB2), installing dropbear from "
-    + PAYLOAD_BASE_URL_TOKEN
-    + "\" >> /qmf/www/rsrc/log\n"
-    "  curl -Nks "
-    + PAYLOAD_BASE_URL_TOKEN
-    + "/assets/dropbear_2015.71-r0_qb2.ipk -o /tmp/dropbear_2015.71-r0_qb2.ipk >> /qmf/www/rsrc/log 2>&1\n"
-    "  opkg install /tmp/dropbear_2015.71-r0_qb2.ipk >> /qmf/www/rsrc/log 2>&1\n"
-    "  sed -i 's/root:DISABLED/root:FTR0zlZvsHEF2/' /etc/passwd\n"
-    "fi\n"
-    "/etc/init.d/iptables restart >> /qmf/www/rsrc/log 2>&1\n"
-    "/etc/init.d/dropbear start >> /qmf/www/rsrc/log 2>&1\n"
-    "echo \"Fetching bundled update-rooted.sh from "
-    + PAYLOAD_BASE_URL_TOKEN
-    + "\" >> /qmf/www/rsrc/log\n"
-    "curl -Nks "
-    + PAYLOAD_BASE_URL_TOKEN
-    + "/assets/update-rooted.sh -o /root/update-rooted.sh >> /qmf/www/rsrc/log 2>&1\n"
-    "chmod +x /root/update-rooted.sh 2>/dev/null\n"
-    "export TOON_LOCAL_ASSETS_URL=\""
+    + "/assets/toon_apply_root.sh -o /tmp/toon_apply_root.sh >> /qmf/www/rsrc/log 2>&1 || exit 1\n"
+    "chmod +x /tmp/toon_apply_root.sh\n"
+    "exec /bin/sh /tmp/toon_apply_root.sh \""
     + PAYLOAD_BASE_URL_TOKEN
     + "/assets\"\n"
-    "sh /root/update-rooted.sh -f >> /qmf/www/rsrc/log 2>&1\n"
-    "echo \"Your Toon is rooted, username: root ; password: toon\" >> /qmf/www/rsrc/log\n"
-    "echo \"### Reached End Of Job ###\" >> /qmf/www/rsrc/log\n"
-    "killall -9 qt-gui\n"
-    "sync\n"
 )
 
 SSH_CHECK_PAYLOAD = (
@@ -116,8 +86,8 @@ SSH_CHECK_PAYLOAD = (
 )
 
 CREDITS_REPOS = [
-    ("ToonSoftwareCollective — Root-A-Toon & update-rooted", "https://github.com/ToonSoftwareCollective/Root-A-Toon"),
-    ("timkoers/Root-A-Toon (payload, IPK packages & basisflow)", "https://github.com/timkoers/Root-A-Toon"),
+    ("ToonSoftwareCollective — Root-A-Toon & Toon-ecosystem (inspiratie & IPK/QML-pakketten)", "https://github.com/ToonSoftwareCollective/Root-A-Toon"),
+    ("timkoers/Root-A-Toon (payload-flow & dropbear IPK-pakketten)", "https://github.com/timkoers/Root-A-Toon"),
     ("ToonSoftwareCollective/Root-A-Toon-USB-Stick (activatie- & logflow)", "https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick"),
 ]
 
@@ -660,8 +630,8 @@ class ToonRootGUI:
         self.unifi_ignore_ssl_var = tk.BooleanVar(value=True)
         self.show_key_var = tk.BooleanVar(value=False)
 
-        router_type_box = ttk.LabelFrame(tab, text="Kies je router-type voor Stap 2", padding=8)
-        router_type_box.pack(fill="x", pady=(0, 8))
+        router_type_box = ttk.LabelFrame(tab, text="Kies je router-type voor Stap 2", padding=6)
+        router_type_box.pack(fill="x", pady=(0, 5))
         ttk.Radiobutton(
             router_type_box,
             text="UniFi Router / Cloud Connector (automatisch VLAN & Wi-Fi via API)",
@@ -700,19 +670,19 @@ class ToonRootGUI:
         prof_box = ttk.LabelFrame(
             self.unifi_container,
             text="Locatie / Site Profielen (voorbereiden voor onderweg & opgeslagen API-keys)",
-            padding=8,
+            padding=6,
         )
-        prof_box.pack(fill="x", pady=(0, 8))
+        prof_box.pack(fill="x", pady=(0, 5))
 
         ttk.Label(prof_box, text="Profielnaam:", style="Card.TLabel").grid(
-            row=0, column=0, sticky="w", padx=4, pady=3
+            row=0, column=0, sticky="w", padx=4, pady=2
         )
         self.profile_combo = ttk.Combobox(prof_box, textvariable=self.profile_var, width=24)
-        self.profile_combo.grid(row=0, column=1, sticky="ew", padx=4, pady=3)
+        self.profile_combo.grid(row=0, column=1, sticky="ew", padx=4, pady=2)
         self.profile_combo.bind("<<ComboboxSelected>>", self._on_profile_selected)
 
         prof_btns = ttk.Frame(prof_box, style="Card.TFrame")
-        prof_btns.grid(row=0, column=2, columnspan=2, sticky="e", padx=4, pady=3)
+        prof_btns.grid(row=0, column=2, columnspan=2, sticky="e", padx=4, pady=2)
         ttk.Button(prof_btns, text="Profiel / Key Opslaan", command=self._save_profile_manual).pack(
             side="left"
         )
@@ -723,10 +693,10 @@ class ToonRootGUI:
 
         ttk.Checkbutton(
             prof_box,
-            text="API-key automatisch veilig opslaan na geslaagde verbinding (versleuteld via Windows DPAPI)",
+            text="API-key automatisch veilig opslaan na geslaagde verbinding (Windows DPAPI)",
             variable=self.auto_save_key_var,
             style="Card.TCheckbutton",
-        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=4, pady=(2, 2))
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=4, pady=1)
 
         ttk.Label(
             prof_box,
@@ -734,13 +704,7 @@ class ToonRootGUI:
             foreground="#1d4ed8",
             background="#ffffff",
             font=("Segoe UI", 9, "bold"),
-        ).grid(row=1, column=2, columnspan=2, sticky="e", padx=4, pady=(2, 2))
-
-        ttk.Label(
-            prof_box,
-            text="Vooraf voorbereiden: typ een nieuwe profielnaam (bijv. 'Klant X'), vul URL + lokale API-key in en klik 'Profiel / Key Opslaan'.",
-            style="Hint.TLabel",
-        ).grid(row=2, column=0, columnspan=4, sticky="w", padx=4, pady=(2, 0))
+        ).grid(row=1, column=2, columnspan=2, sticky="e", padx=4, pady=1)
 
         prof_box.columnconfigure(1, weight=1)
 
@@ -748,12 +712,12 @@ class ToonRootGUI:
         step2a = ttk.LabelFrame(
             self.unifi_container,
             text="Stap 2A: Verbinden met UniFi Router (Lokaal) of UniFi Cloud Connector (api.ui.com)",
-            padding=8,
+            padding=6,
         )
-        step2a.pack(fill="x", pady=(0, 8))
+        step2a.pack(fill="x", pady=(0, 5))
 
         mode_frame = ttk.Frame(step2a, style="Card.TFrame")
-        mode_frame.grid(row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 4))
+        mode_frame.grid(row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 2))
         ttk.Label(mode_frame, text="Verbindingstype:", style="Card.TLabel").pack(side="left", padx=(0, 8))
         ttk.Radiobutton(
             mode_frame,
@@ -773,10 +737,10 @@ class ToonRootGUI:
         ).pack(side="left")
 
         ttk.Label(step2a, text="Console / API URL:", style="Card.TLabel").grid(
-            row=1, column=0, sticky="w", padx=4, pady=4
+            row=1, column=0, sticky="w", padx=4, pady=2
         )
         url_frame = ttk.Frame(step2a, style="Card.TFrame")
-        url_frame.grid(row=1, column=1, sticky="ew", padx=4, pady=4)
+        url_frame.grid(row=1, column=1, sticky="ew", padx=4, pady=2)
         self.url_entry = ttk.Entry(url_frame, textvariable=self.unifi_url_var, width=24)
         self.url_entry.pack(side="left", fill="x", expand=True)
         self.btn_detect_gw = ttk.Button(
@@ -785,10 +749,10 @@ class ToonRootGUI:
         self.btn_detect_gw.pack(side="left", padx=(4, 0))
 
         ttk.Label(step2a, text="API Key (X-API-Key):", style="Card.TLabel").grid(
-            row=1, column=2, sticky="w", padx=(12, 4), pady=4
+            row=1, column=2, sticky="w", padx=(12, 4), pady=2
         )
         key_frame = ttk.Frame(step2a, style="Card.TFrame")
-        key_frame.grid(row=1, column=3, sticky="ew", padx=4, pady=4)
+        key_frame.grid(row=1, column=3, sticky="ew", padx=4, pady=2)
         self.key_entry = ttk.Entry(key_frame, textvariable=self.unifi_key_var, width=24, show="*")
         self.key_entry.pack(side="left", fill="x", expand=True)
         ttk.Checkbutton(
@@ -805,7 +769,7 @@ class ToonRootGUI:
             variable=self.unifi_ignore_ssl_var,
             style="Card.TCheckbutton",
         )
-        self.chk_ignore_ssl.grid(row=2, column=0, columnspan=3, sticky="w", padx=4, pady=4)
+        self.chk_ignore_ssl.grid(row=2, column=0, columnspan=3, sticky="w", padx=4, pady=2)
 
         self.btn_unifi_sites = ttk.Button(
             step2a,
@@ -813,7 +777,7 @@ class ToonRootGUI:
             command=self._unifi_connect_and_verify,
             style="Primary.TButton",
         )
-        self.btn_unifi_sites.grid(row=2, column=3, sticky="e", padx=4, pady=4)
+        self.btn_unifi_sites.grid(row=2, column=3, sticky="e", padx=4, pady=2)
 
         self.unifi_conn_label = tk.Label(
             step2a,
@@ -823,7 +787,7 @@ class ToonRootGUI:
             fg="#334155",
             font=("Segoe UI", 9, "bold"),
         )
-        self.unifi_conn_label.grid(row=3, column=0, columnspan=4, sticky="w", padx=4, pady=(4, 0))
+        self.unifi_conn_label.grid(row=3, column=0, columnspan=4, sticky="w", padx=4, pady=(2, 0))
 
         step2a.columnconfigure(1, weight=1)
         step2a.columnconfigure(3, weight=1)
@@ -834,10 +798,10 @@ class ToonRootGUI:
             text="Stap 2B: Kies Console/Site, Bestaand of Nieuw Wi-Fi & Test-VLAN (ontgrendelt na verbinding)",
             padding=6,
         )
-        step2b.pack(fill="x", pady=(0, 6))
+        step2b.pack(fill="x", pady=(0, 4))
 
         ttk.Label(step2b, text="Console / Router:", style="Card.TLabel").grid(
-            row=0, column=0, sticky="w", padx=4, pady=4
+            row=0, column=0, sticky="w", padx=4, pady=2
         )
         self.console_combo = ttk.Combobox(
             step2b,
@@ -846,21 +810,21 @@ class ToonRootGUI:
             state="readonly",
             width=30,
         )
-        self.console_combo.grid(row=0, column=1, sticky="ew", padx=4, pady=4)
+        self.console_combo.grid(row=0, column=1, sticky="ew", padx=4, pady=2)
         self.console_combo.bind("<<ComboboxSelected>>", self._on_console_selected)
 
         ttk.Label(step2b, text="Site ID:", style="Card.TLabel").grid(
-            row=0, column=2, sticky="w", padx=(12, 4), pady=4
+            row=0, column=2, sticky="w", padx=(12, 4), pady=2
         )
         self.site_combo = ttk.Combobox(step2b, textvariable=self.unifi_site_var, width=26)
-        self.site_combo.grid(row=0, column=3, sticky="ew", padx=4, pady=4)
+        self.site_combo.grid(row=0, column=3, sticky="ew", padx=4, pady=2)
         self.site_combo.bind("<<ComboboxSelected>>", self._on_site_selected)
 
         ttk.Label(step2b, text="Wi-Fi Doel (Nieuw / Bestaand):", style="Card.TLabel").grid(
-            row=1, column=0, sticky="w", padx=4, pady=4
+            row=1, column=0, sticky="w", padx=4, pady=2
         )
         wifi_pick_frame = ttk.Frame(step2b, style="Card.TFrame")
-        wifi_pick_frame.grid(row=1, column=1, columnspan=3, sticky="ew", padx=4, pady=4)
+        wifi_pick_frame.grid(row=1, column=1, columnspan=3, sticky="ew", padx=4, pady=2)
         self.existing_wifi_combo = ttk.Combobox(
             wifi_pick_frame,
             textvariable=self.existing_wifi_var,
@@ -876,41 +840,41 @@ class ToonRootGUI:
         self.btn_refresh_wifis.pack(side="left", padx=(6, 0))
 
         ttk.Label(step2b, text="VLAN ID (1-4094):", style="Card.TLabel").grid(
-            row=2, column=0, sticky="w", padx=4, pady=4
+            row=2, column=0, sticky="w", padx=4, pady=2
         )
         ent_vlan = ttk.Entry(step2b, textvariable=self.vlan_id_var, width=26)
-        ent_vlan.grid(row=2, column=1, sticky="ew", padx=4, pady=4)
+        ent_vlan.grid(row=2, column=1, sticky="ew", padx=4, pady=2)
 
         ttk.Label(step2b, text="Tijdelijke VLAN-naam:", style="Card.TLabel").grid(
-            row=2, column=2, sticky="w", padx=(12, 4), pady=4
+            row=2, column=2, sticky="w", padx=(12, 4), pady=2
         )
         ent_net = ttk.Entry(step2b, textvariable=self.vlan_name_var, width=26)
-        ent_net.grid(row=2, column=3, sticky="ew", padx=4, pady=4)
+        ent_net.grid(row=2, column=3, sticky="ew", padx=4, pady=2)
 
         ttk.Label(step2b, text="Subnet (CIDR):", style="Card.TLabel").grid(
-            row=3, column=0, sticky="w", padx=4, pady=4
+            row=3, column=0, sticky="w", padx=4, pady=2
         )
         ent_sub = ttk.Entry(step2b, textvariable=self.subnet_var, width=26)
-        ent_sub.grid(row=3, column=1, sticky="ew", padx=4, pady=4)
+        ent_sub.grid(row=3, column=1, sticky="ew", padx=4, pady=2)
 
         ttk.Label(step2b, text="DHCP DNS-IP (laptop):", style="Card.TLabel").grid(
-            row=3, column=2, sticky="w", padx=(12, 4), pady=4
+            row=3, column=2, sticky="w", padx=(12, 4), pady=2
         )
         dns_frame = ttk.Frame(step2b, style="Card.TFrame")
-        dns_frame.grid(row=3, column=3, sticky="ew", padx=4, pady=4)
+        dns_frame.grid(row=3, column=3, sticky="ew", padx=4, pady=2)
         ent_dns = ttk.Entry(dns_frame, textvariable=self.vlan_dns_var, width=18)
         ent_dns.pack(side="left", fill="x", expand=True)
         btn_use_ip = ttk.Button(dns_frame, text="Huidig IP", command=self._use_current_ip_for_vlan_dns)
         btn_use_ip.pack(side="left", padx=(4, 0))
 
         ttk.Label(step2b, text="Wi-Fi SSID:", style="Card.TLabel").grid(
-            row=4, column=0, sticky="w", padx=4, pady=4
+            row=4, column=0, sticky="w", padx=4, pady=2
         )
         self.ssid_entry = ttk.Entry(step2b, textvariable=self.ssid_var, width=26)
-        self.ssid_entry.grid(row=4, column=1, sticky="ew", padx=4, pady=4)
+        self.ssid_entry.grid(row=4, column=1, sticky="ew", padx=4, pady=2)
 
         ttk.Label(step2b, text="Wi-Fi Frequentie:", style="Card.TLabel").grid(
-            row=4, column=2, sticky="w", padx=(12, 4), pady=4
+            row=4, column=2, sticky="w", padx=(12, 4), pady=2
         )
         self.band_combo = ttk.Combobox(
             step2b,
@@ -919,24 +883,24 @@ class ToonRootGUI:
             state="readonly",
             width=24,
         )
-        self.band_combo.grid(row=4, column=3, sticky="ew", padx=4, pady=4)
+        self.band_combo.grid(row=4, column=3, sticky="ew", padx=4, pady=2)
 
         ttk.Label(step2b, textvariable=self.psk_label_var, style="Card.TLabel").grid(
-            row=5, column=0, sticky="w", padx=4, pady=4
+            row=5, column=0, sticky="w", padx=4, pady=2
         )
         self.psk_entry = ttk.Entry(step2b, textvariable=self.psk_var, width=26)
-        self.psk_entry.grid(row=5, column=1, sticky="ew", padx=4, pady=4)
+        self.psk_entry.grid(row=5, column=1, sticky="ew", padx=4, pady=2)
         ttk.Label(
             step2b,
-            text="Tip: '2.4' werkt voor Toon 1 & Toon 2; kies '2.4+5' alleen als je zeker weet dat je Toon 2 gebruikt.",
+            text="Tip: '2.4' voor Toon 1 & 2; '2.4+5' alleen voor Toon 2.",
             style="Hint.TLabel",
-        ).grid(row=5, column=2, columnspan=2, sticky="w", padx=(12, 4), pady=4)
+        ).grid(row=5, column=2, columnspan=2, sticky="w", padx=(12, 4), pady=2)
 
         step2b.columnconfigure(1, weight=1)
         step2b.columnconfigure(3, weight=1)
 
         u_btns = ttk.Frame(step2b, style="Card.TFrame")
-        u_btns.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(10, 2))
+        u_btns.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(6, 2))
 
         self.btn_unifi_provision = ttk.Button(
             u_btns,
@@ -1127,10 +1091,37 @@ class ToonRootGUI:
             command=self._show_activation_recovery_help,
         ).pack(side="right")
 
+        footer = ttk.Frame(tab)
+        footer.pack(fill="x", side="bottom", pady=(6, 0))
+        ttk.Label(
+            footer,
+            text="Tip: Klik na 'Start DNS + 31080/Payload' op 'Zelftest Servers' om te verifiëren dat alles lokaal reageert.",
+            foreground="#334155",
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Button(footer, text="Bekijk Live Logs ->", command=lambda: self.notebook.select(3)).pack(
+            side="right"
+        )
+
+        # Stap 5/6: Afronden & Opruimen (altijd zichtbaar onderaan)
+        cleanup_box = ttk.LabelFrame(tab, text="Afronden & Opruimen (laatste stap na rooten)", padding=8)
+        cleanup_box.pack(fill="x", side="bottom", pady=(6, 0))
+
+        self.cleanup_status_var = tk.StringVar(value="Geen actief test-VLAN/Wi-Fi aangemaakt in deze sessie.")
+        ttk.Label(cleanup_box, textvariable=self.cleanup_status_var, style="Card.TLabel").pack(
+            side="left", fill="x", expand=True
+        )
+        self.btn_finish_cleanup = ttk.Button(
+            cleanup_box,
+            text="Stop Servers & Ruim Test-VLAN/Wi-Fi Op",
+            command=self._finish_and_cleanup,
+            style="Danger.TButton",
+        )
+        self.btn_finish_cleanup.pack(side="right", padx=(8, 0))
+
         payload_box = ttk.LabelFrame(
             tab,
             text="Payload Commando / Script (wordt als root op de Toon 1/2 uitgevoerd bij GetUpgrade)",
-            padding=10,
+            padding=8,
         )
         payload_box.pack(fill="both", expand=True)
 
@@ -1171,19 +1162,21 @@ class ToonRootGUI:
             highlightthickness=1,
             highlightbackground="#bfdbfe",
         )
-        self.payload_mode_label.pack(fill="x", pady=(0, 6))
+        self.payload_mode_label.pack(fill="x", pady=(0, 4))
 
         ttk.Label(
             payload_box,
-            text="Tip: test bij twijfel eerst met 'Test-payload' (toon-melding + GUI-herstart), en kies daarna 'Root-payload (Toon 1 & 2, zelfvoorzienend)' (dropbear SSH + update-rooted.sh lokaal via deze laptop).",
+            text="Tip: test bij twijfel eerst met 'Test-payload' (melding + GUI-herstart); kies daarna 'Root-payload (Toon 1 & 2, zelfvoorzienend)' voor SSH + fixes via deze laptop.",
             foreground="#92400e",
             background="#ffffff",
             font=("Segoe UI", 9, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
+            wraplength=920,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 4))
 
         self.payload_editor = scrolledtext.ScrolledText(
             payload_box,
-            height=6,
+            height=5,
             bg="#ffffff",
             fg="#0f172a",
             font=("Consolas", 10),
@@ -1194,33 +1187,6 @@ class ToonRootGUI:
         self.payload_editor.pack(fill="both", expand=True)
         self.payload_editor.insert("1.0", DEFAULT_TEST_PAYLOAD)
         self.payload_editor.bind("<KeyRelease>", lambda _e: self._sync_runtime_payload_live(announce=False))
-
-        # Stap 5/6: Afronden & Opruimen
-        cleanup_box = ttk.LabelFrame(tab, text="Afronden & Opruimen (laatste stap na rooten)", padding=10)
-        cleanup_box.pack(fill="x", pady=(8, 0))
-
-        self.cleanup_status_var = tk.StringVar(value="Geen actief test-VLAN/Wi-Fi aangemaakt in deze sessie.")
-        ttk.Label(cleanup_box, textvariable=self.cleanup_status_var, style="Card.TLabel").pack(
-            side="left", fill="x", expand=True
-        )
-        self.btn_finish_cleanup = ttk.Button(
-            cleanup_box,
-            text="Stop Servers & Ruim Test-VLAN/Wi-Fi Op",
-            command=self._finish_and_cleanup,
-            style="Danger.TButton",
-        )
-        self.btn_finish_cleanup.pack(side="right", padx=(8, 0))
-
-        footer = ttk.Frame(tab)
-        footer.pack(fill="x", pady=(8, 0))
-        ttk.Label(
-            footer,
-            text="Tip: Klik na 'Start DNS + 31080/Payload' op 'Zelftest Servers' om te verifiëren dat alles lokaal reageert.",
-            foreground="#334155",
-        ).pack(side="left", fill="x", expand=True)
-        ttk.Button(footer, text="Bekijk Live Logs ->", command=lambda: self.notebook.select(3)).pack(
-            side="right"
-        )
 
     def _build_tab_logs(self) -> None:
         tab = ttk.Frame(self.notebook, padding=10)
@@ -1767,7 +1733,7 @@ class ToonRootGUI:
                 "• Niet-geactiveerde Toon (activatiewizard): vul een willekeurige 10-teken code in -> accepteer lege instellingen -> "
                 "wacht 10 sec en haal de stroom eraf (herstart) -> klik daarna op Klaar/Finish -> ga naar Instellingen -> Software.\n"
                 "• Toon 2 op firmware 5.xx.100 zonder reactie: voer factory recovery terug naar 4.9.x uit (houd resetknop onderaan scherm ingedrukt tijdens opstarten, tik op scherm en blijf resetknop vasthouden tot herstart).\n"
-                "• Al-geactiveerde Toon: als er wél DNS binnenkomt maar geen verkeer op :31080, blokkeer dan tijdelijk TCP/443 (VPN) en TCP/8883 (MQTT) voor de Toon op je router tot GetUpgrade geweest is (haal die blokkade wel weer weg als update-rooted.sh extra mods van internet moet halen).\n\n",
+                "• Al-geactiveerde Toon: als er wél DNS binnenkomt maar geen verkeer op :31080, blokkeer dan tijdelijk TCP/443 (VPN) en TCP/8883 (MQTT) voor de Toon op je router tot GetUpgrade geweest is (haal die blokkade wel weer weg als het script extra UI-mods via je laptop of internet moet ophalen).\n\n",
             ),
             ("heading", "5. Afronden & Opruimen na het rooten\n"),
             (
@@ -2175,7 +2141,7 @@ class ToonRootGUI:
         norm = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
         if norm == SELF_CONTAINED_ROOT_PAYLOAD.strip():
             self.payload_mode_var.set(
-                "Actieve payload: ROOT-PAYLOAD (Toon 1 & 2 zelfvoorzienend — installeert dropbear SSH & update-rooted -f)"
+                "Actieve payload: ROOT-PAYLOAD (Toon 1 & 2 zelfvoorzienend — installeert dropbear SSH & herschreven root-fixes)"
             )
             self.payload_mode_label.configure(bg="#fef2f2", fg="#991b1b", highlightbackground="#fecaca")
         elif norm == DEFAULT_TEST_PAYLOAD.strip():
@@ -2218,7 +2184,7 @@ class ToonRootGUI:
         self.payload_editor.insert("1.0", SELF_CONTAINED_ROOT_PAYLOAD)
         self._sync_runtime_payload_live(announce=True)
         self._append_log(
-            "Zelfvoorzienende Root-payload (Toon 1 & 2) ingesteld — gebruikt lokaal gebundelde dropbear IPK's & update-rooted.sh."
+            "Zelfvoorzienende Root-payload (Toon 1 & 2) ingesteld — gebruikt lokaal gebundelde dropbear IPK's & toon_apply_root.sh."
         )
 
     def _set_test_payload(self) -> None:
@@ -2348,7 +2314,7 @@ class ToonRootGUI:
 
         ttk.Label(
             wrap,
-            text="Lokaal gebundeld in toon_root/assets/: dropbear (qb2 & cortexa9hf-vfp-neon), update-rooted.sh, tsc, toonstore en cacert.pem.",
+            text="Zelfgeschreven root-scripts in toon_root/assets/ (toon_apply_root.sh & tsc_helper.sh); gebundelde pakketten: dropbear (qb2 & nxt), toonstore en cacert.pem.",
             wraplength=630,
             foreground="#475569",
         ).pack(anchor="w", pady=(10, 8))

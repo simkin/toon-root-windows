@@ -173,10 +173,7 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     # Root-payload preset en Credits zijn aanwezig voor Toon 1 & Toon 2
                     gui._set_root_payload()
                     root_txt = gui.payload_editor.get("1.0", "end-1c")
-                    self.assertIn("dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk", root_txt)
-                    self.assertIn("dropbear_2015.71-r0_qb2.ipk", root_txt)
-                    self.assertIn(f"{PAYLOAD_BASE_URL_TOKEN}/assets/update-rooted.sh", root_txt)
-                    self.assertIn("TOON_LOCAL_ASSETS_URL", root_txt)
+                    self.assertIn(f"{PAYLOAD_BASE_URL_TOKEN}/assets/toon_apply_root.sh", root_txt)
                     self.assertIn("ROOT-PAYLOAD", gui.payload_mode_var.get())
                     self.assertIn("https://github.com/timkoers/Root-A-Toon", dict(CREDITS_REPOS).values())
                     self.assertIn(
@@ -197,7 +194,7 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     )
                     gui.toon_runtime = fake_rt
                     gui._set_root_payload()
-                    self.assertIn("update-rooted.sh", fake_rt.payload_cmd)
+                    self.assertIn("toon_apply_root.sh", fake_rt.payload_cmd)
                     gui.toon_runtime = None
 
                     # Sync UniFi VLAN DNS knop wordt actief bij IP-afwijking binnen test-VLAN
