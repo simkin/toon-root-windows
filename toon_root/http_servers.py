@@ -33,6 +33,10 @@ BUNDLED_ASSETS: dict[str, str] = {
     "tsc_helper.sh": "text/x-shellscript; charset=utf-8",
     "toonstore.tar.gz": "application/gzip",
     "toonstore-version.txt": "text/plain; charset=utf-8",
+    "freetoon.tar.gz": "application/gzip",
+    "freetoon-version.txt": "text/plain; charset=utf-8",
+    "retoon.tar.gz": "application/gzip",
+    "retoon-version.txt": "text/plain; charset=utf-8",
     "cacert.pem": "application/x-pem-file",
 }
 

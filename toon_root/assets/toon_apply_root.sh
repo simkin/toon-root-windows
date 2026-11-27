@@ -5,6 +5,8 @@
 LOG_FILE="/qmf/www/rsrc/log"
 BACKUP_DIR="/root/toon_root_backup"
 ASSET_BASE_URL="${1:-${TOON_LOCAL_ASSETS_URL:-}}"
+EXTRA_UI="${2:-none}"
+AUTO_SWITCH_UI="${3:-0}"
 ROOT_PASS_HASH="FTR0zlZvsHEF2" # crypt hash for password 'toon'
 
 log_msg() {
@@ -190,6 +192,36 @@ patch_lighttpd_and_certs() {
     fi
 }
 
+install_bundled_qml_app() {
+    APP="$1"
+    OPKG_REMOVE="${2:-0}"
+    [ -n "$ASSET_BASE_URL" ] || return 1
+    VER=$(curl -fNks --connect-timeout 3 --max-time 6 "${ASSET_BASE_URL}/${APP}-version.txt" | tr -d '\r\n')
+    [ -n "$VER" ] || return 1
+
+    TMP_APP_DIR="/tmp/${APP}-install"
+    rm -rf "$TMP_APP_DIR"
+    mkdir -p "$TMP_APP_DIR"
+    if curl -fNks --connect-timeout 3 --max-time 20 "${ASSET_BASE_URL}/${APP}.tar.gz" -o "${TMP_APP_DIR}/${APP}.tar.gz" && \
+       tar -xzf "${TMP_APP_DIR}/${APP}.tar.gz" -C "$TMP_APP_DIR"; then
+        if [ "$OPKG_REMOVE" = "1" ] && opkg list-installed "$APP" 2>/dev/null | grep -q "$APP"; then
+            opkg remove "$APP" >> "$LOG_FILE" 2>&1
+        fi
+        rm -rf "/qmf/qml/apps/${APP}"*
+        APPDIR=$(find "$TMP_APP_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+        if [ -n "$APPDIR" ]; then
+            mv "$APPDIR" "/qmf/qml/apps/${APP}-${VER}"
+            chmod +x "/qmf/qml/apps/${APP}-${VER}"/*.sh 2>/dev/null || true
+            ln -s "/qmf/qml/apps/${APP}-${VER}" "/qmf/qml/apps/${APP}"
+            rm -rf "$TMP_APP_DIR"
+            log_msg "Installed bundled ${APP} (${VER})"
+            return 0
+        fi
+    fi
+    rm -rf "$TMP_APP_DIR"
+    return 1
+}
+
 install_ui_mods_and_toonstore() {
     if [ "$VERS_MAJOR" -gt 4 ] || { [ "$VERS_MAJOR" -eq 4 ] && [ "$VERS_MINOR" -ge 16 ]; }; then
         if [ -n "$ASSET_BASE_URL" ] && [ -n "$RUNNINGVERSION" ]; then
@@ -216,24 +248,45 @@ install_ui_mods_and_toonstore() {
         fi
     fi
 
-    if [ "$VERS_MAJOR" -gt 4 ] && [ -n "$ASSET_BASE_URL" ]; then
-        VER=$(curl -fNks --connect-timeout 3 --max-time 6 "${ASSET_BASE_URL}/toonstore-version.txt" | tr -d '\r\n')
-        if [ -n "$VER" ]; then
-            rm -rf /tmp/toonstore-install
-            mkdir -p /tmp/toonstore-install
-            if curl -fNks --connect-timeout 3 --max-time 20 "${ASSET_BASE_URL}/toonstore.tar.gz" -o /tmp/toonstore-install/toonstore.tar.gz && tar -xzf /tmp/toonstore-install/toonstore.tar.gz -C /tmp/toonstore-install; then
-                opkg list-installed toonstore | grep -q toonstore && opkg remove toonstore >> "$LOG_FILE" 2>&1
-                rm -rf /qmf/qml/apps/toonstore*
-                APPDIR=$(find /tmp/toonstore-install -mindepth 1 -maxdepth 1 -type d | head -n 1)
-                if [ -n "$APPDIR" ]; then
-                    mv "$APPDIR" "/qmf/qml/apps/toonstore-${VER}"
-                    ln -s "/qmf/qml/apps/toonstore-${VER}" /qmf/qml/apps/toonstore
-                    log_msg "Installed bundled ToonStore ${VER}"
-                fi
-            fi
-            rm -rf /tmp/toonstore-install
-        fi
+    if [ "$VERS_MAJOR" -gt 4 ]; then
+        install_bundled_qml_app toonstore 1 || log_msg "[WARN] Could not install bundled ToonStore"
     fi
+}
+
+install_extra_ui_app() {
+    case "$EXTRA_UI" in
+        freetoon|retoon)
+            install_bundled_qml_app "$EXTRA_UI" 0 || log_msg "[WARN] Could not install bundled ${EXTRA_UI} app"
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+trigger_extra_ui_switch() {
+    [ "$AUTO_SWITCH_UI" = "1" ] || return 0
+    case "$EXTRA_UI" in
+        freetoon)
+            SCRIPT="/qmf/qml/apps/freetoon/freetoon.sh"
+            [ -s "$SCRIPT" ] || return 0
+            log_msg "Scheduling FreeToon download & UI switch (runs detached in 8s)..."
+            (
+                sleep 8
+                /bin/sh "$SCRIPT" >/var/log/freetoon-setup.log 2>&1
+            ) </dev/null >/dev/null 2>&1 &
+            ;;
+        retoon)
+            SCRIPT="/qmf/qml/apps/retoon/retoon.sh"
+            [ -s "$SCRIPT" ] || return 0
+            log_msg "Scheduling ReToon download & setup (runs detached in 8s)..."
+            (
+                sleep 8
+                printf '%s' "$([ "$ARCH" = "nxt" ] && echo toon2 || echo toon1)" > /tmp/retoon.board
+                /bin/sh "$SCRIPT" install >/var/log/retoon-setup.log 2>&1
+            ) </dev/null >/dev/null 2>&1 &
+            ;;
+    esac
 }
 
 install_tsc_helper() {
@@ -262,9 +315,11 @@ patch_timeserver_and_hosts
 disable_quby_vpn_and_telemetry
 patch_lighttpd_and_certs
 install_ui_mods_and_toonstore
+install_extra_ui_app
 install_tsc_helper
 
 log_msg "Your Toon is rooted, username: root ; password: toon"
+trigger_extra_ui_switch
 log_msg "Finished fixing files!"
 log_msg "### Reached End Of Job ###"
 sync

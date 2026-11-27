@@ -99,8 +99,12 @@ class HttpServersTests(unittest.TestCase):
                 self.assertNotIn("[[", text_sh)
 
         self.assertIn("tsc_helper.sh", asset_bytes["toon_apply_root.sh"].decode("utf-8"))
+        self.assertIn("install_extra_ui_app", asset_bytes["toon_apply_root.sh"].decode("utf-8"))
+        self.assertIn("trigger_extra_ui_switch", asset_bytes["toon_apply_root.sh"].decode("utf-8"))
         self.assertIn("update_nxt_sensors", asset_bytes["tsc_helper.sh"].decode("utf-8"))
         self.assertIn(b"BEGIN CERTIFICATE", asset_bytes["cacert.pem"])
+        self.assertEqual(asset_bytes["freetoon-version.txt"].decode("utf-8").strip(), "1.0.9")
+        self.assertEqual(asset_bytes["retoon-version.txt"].decode("utf-8").strip(), "1.0.18")
 
         # Firmware resources-<arch>-<ver>.zip cache/proxy test + ongeldige bestandsnamen blokkeren
         with tempfile.TemporaryDirectory() as tmpdir, patch(

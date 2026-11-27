@@ -62,21 +62,46 @@ DEFAULT_TEST_PAYLOAD = (
     "killall -9 qt-gui\n"
 )
 
-SELF_CONTAINED_ROOT_PAYLOAD = (
-    "#!/bin/sh\n"
-    "iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1\n"
-    "mkdir -p /qmf/www/rsrc\n"
-    "echo \"Downloading toon_apply_root.sh from "
-    + PAYLOAD_BASE_URL_TOKEN
-    + "...\" > /qmf/www/rsrc/log\n"
-    "curl -fNks --connect-timeout 3 --max-time 20 "
-    + PAYLOAD_BASE_URL_TOKEN
-    + "/assets/toon_apply_root.sh -o /tmp/toon_apply_root.sh >> /qmf/www/rsrc/log 2>&1 || exit 1\n"
-    "chmod +x /tmp/toon_apply_root.sh\n"
-    "exec /bin/sh /tmp/toon_apply_root.sh \""
-    + PAYLOAD_BASE_URL_TOKEN
-    + "/assets\"\n"
-)
+def build_root_payload(extra_ui: str = "none", auto_switch: bool = False) -> str:
+    """Bouw het zelfvoorzienende Toon 1 & 2 root-script met optionele extra UI-app."""
+    ui = extra_ui if extra_ui in ("none", "freetoon", "retoon") else "none"
+    cmd = f'exec /bin/sh /tmp/toon_apply_root.sh "{PAYLOAD_BASE_URL_TOKEN}/assets"'
+    if ui != "none":
+        switch_flag = "1" if auto_switch else "0"
+        cmd = f'{cmd} "{ui}" "{switch_flag}"'
+    return (
+        "#!/bin/sh\n"
+        "iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1\n"
+        "mkdir -p /qmf/www/rsrc\n"
+        "echo \"Downloading toon_apply_root.sh from "
+        + PAYLOAD_BASE_URL_TOKEN
+        + "...\" > /qmf/www/rsrc/log\n"
+        "curl -fNks --connect-timeout 3 --max-time 20 "
+        + PAYLOAD_BASE_URL_TOKEN
+        + "/assets/toon_apply_root.sh -o /tmp/toon_apply_root.sh >> /qmf/www/rsrc/log 2>&1 || exit 1\n"
+        "chmod +x /tmp/toon_apply_root.sh\n"
+        + cmd
+        + "\n"
+    )
+
+
+SELF_CONTAINED_ROOT_PAYLOAD = build_root_payload("none", False)
+
+EXTRA_UI_INFO: dict[str, str] = {
+    "none": (
+        "Standaard (aanbevolen): behoudt de bekende Toon-interface, geroot met SSH + ToonStore. "
+        "Je kunt FreeToon of ReToon later altijd nog handmatig installeren."
+    ),
+    "freetoon": (
+        "FreeToon (voor iedereen geschikt): moderne, snelle LVGL-interface (klok/dimscherm, Buienradar, Afvalkalender, "
+        "HomeWizard P1, ESPHome/HA). De ToonStore-app wordt lokaal meegeïnstalleerd en je kunt altijd terug naar standaard Toon."
+    ),
+    "retoon": (
+        "ReToon — vooral interessant als je al Home Assistant gebruikt in huis: maakt van de Toon een Home Assistant "
+        "wandpaneel (live dashboards, MQTT, Z-Wave JS) + basis-thermostaat. Let op: nog in testfase volgens de makers "
+        "(nog niet getest op een echte cv-ketel; apart OS-image van 13–29 MB)."
+    ),
+}
 
 SSH_CHECK_PAYLOAD = (
     "#!/bin/sh\n"
@@ -89,6 +114,8 @@ CREDITS_REPOS = [
     ("ToonSoftwareCollective — Root-A-Toon & Toon-ecosystem (inspiratie & IPK/QML-pakketten)", "https://github.com/ToonSoftwareCollective/Root-A-Toon"),
     ("timkoers/Root-A-Toon (payload-flow & dropbear IPK-pakketten)", "https://github.com/timkoers/Root-A-Toon"),
     ("ToonSoftwareCollective/Root-A-Toon-USB-Stick (activatie- & logflow)", "https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick"),
+    ("ToonSoftwareCollective/freetoon (FreeToon launcher & snelle LVGL-UI)", "https://github.com/ToonSoftwareCollective/freetoon"),
+    ("ToonSoftwareCollective/ReToon (ReToon Home Assistant wandpaneel-OS)", "https://github.com/ToonSoftwareCollective/ReToon"),
 ]
 
 
@@ -1007,15 +1034,15 @@ class ToonRootGUI:
         self.profile_var.trace_add("write", lambda *_: self._update_profile_key_status())
 
     def _build_tab_execution(self) -> None:
-        tab = ttk.Frame(self.notebook, padding=10)
+        tab = ttk.Frame(self.notebook, padding=(10, 8))
         self.notebook.add(tab, text="3. Payload & Uitvoering")
 
         ctrl_box = ttk.LabelFrame(
             tab,
             text="Stap 3A: Lokale Servers Starten & Controleren (DNS :53, Service Center :31080, Payload)",
-            padding=10,
+            padding=(8, 6),
         )
-        ctrl_box.pack(fill="x", pady=(0, 8))
+        ctrl_box.pack(fill="x", pady=(0, 5))
 
         self.btn_start = ttk.Button(
             ctrl_box,
@@ -1042,8 +1069,8 @@ class ToonRootGUI:
         )
         self.btn_stop.pack(side="right")
 
-        live_box = ttk.LabelFrame(tab, text="Stap 3B: Live Toon Voortgang (automatisch bijgewerkt)", padding=10)
-        live_box.pack(fill="x", pady=(0, 8))
+        live_box = ttk.LabelFrame(tab, text="Stap 3B: Live Toon Voortgang (automatisch bijgewerkt)", padding=(8, 6))
+        live_box.pack(fill="x", pady=(0, 5))
 
         live_items = [
             ("dns", "[ ] 1. DNS-verzoek feed.hae.int ontvangen (wacht op Toon...)"),
@@ -1059,14 +1086,14 @@ class ToonRootGUI:
                 anchor="w",
                 bg="#ffffff",
                 fg="#334155",
-                font=("Segoe UI", 10),
-                pady=2,
+                font=("Segoe UI", 9),
+                pady=1,
             )
-            lbl.pack(fill="x", pady=1)
+            lbl.pack(fill="x", pady=0)
             self._live_checks[key] = lbl
 
         ssh_row = ttk.Frame(live_box, style="Card.TFrame")
-        ssh_row.pack(fill="x", pady=(6, 0))
+        ssh_row.pack(fill="x", pady=(4, 0))
         self.toon_ssh_var = tk.StringVar(value="Toon IP / SSH: wacht op Toon-contact...")
         ttk.Label(ssh_row, textvariable=self.toon_ssh_var, style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(
             side="left", fill="x", expand=True
@@ -1092,7 +1119,7 @@ class ToonRootGUI:
         ).pack(side="right")
 
         footer = ttk.Frame(tab)
-        footer.pack(fill="x", side="bottom", pady=(6, 0))
+        footer.pack(fill="x", side="bottom", pady=(4, 0))
         ttk.Label(
             footer,
             text="Tip: Klik na 'Start DNS + 31080/Payload' op 'Zelftest Servers' om te verifiëren dat alles lokaal reageert.",
@@ -1103,8 +1130,8 @@ class ToonRootGUI:
         )
 
         # Stap 5/6: Afronden & Opruimen (altijd zichtbaar onderaan)
-        cleanup_box = ttk.LabelFrame(tab, text="Afronden & Opruimen (laatste stap na rooten)", padding=8)
-        cleanup_box.pack(fill="x", side="bottom", pady=(6, 0))
+        cleanup_box = ttk.LabelFrame(tab, text="Afronden & Opruimen (laatste stap na rooten)", padding=(8, 5))
+        cleanup_box.pack(fill="x", side="bottom", pady=(5, 0))
 
         self.cleanup_status_var = tk.StringVar(value="Geen actief test-VLAN/Wi-Fi aangemaakt in deze sessie.")
         ttk.Label(cleanup_box, textvariable=self.cleanup_status_var, style="Card.TLabel").pack(
@@ -1121,7 +1148,7 @@ class ToonRootGUI:
         payload_box = ttk.LabelFrame(
             tab,
             text="Payload Commando / Script (wordt als root op de Toon 1/2 uitgevoerd bij GetUpgrade)",
-            padding=8,
+            padding=(8, 6),
         )
         payload_box.pack(fill="both", expand=True)
 
@@ -1173,19 +1200,76 @@ class ToonRootGUI:
         )
         self.payload_mode_label.pack(fill="x", pady=(0, 4))
 
-        ttk.Label(
+        self.extra_ui_var = tk.StringVar(value="none")
+        self.extra_ui_auto_switch_var = tk.BooleanVar(value=False)
+        self.extra_ui_hint_var = tk.StringVar(value=EXTRA_UI_INFO["none"])
+
+        extra_box = tk.Frame(
             payload_box,
-            text="Tip: test bij twijfel eerst met 'Test-payload' (melding + GUI-herstart); kies daarna 'Root-payload (Toon 1 & 2, zelfvoorzienend)' voor SSH + fixes via deze laptop.",
-            foreground="#92400e",
-            background="#ffffff",
+            bg="#f8fafc",
+            padx=8,
+            pady=4,
+            highlightthickness=1,
+            highlightbackground="#cbd5e1",
+        )
+        extra_box.pack(fill="x", pady=(0, 4))
+
+        extra_row = tk.Frame(extra_box, bg="#f8fafc")
+        extra_row.pack(fill="x")
+        tk.Label(
+            extra_row,
+            text="Optioneel bij Root-payload:",
+            bg="#f8fafc",
+            fg="#0f172a",
             font=("Segoe UI", 9, "bold"),
-            wraplength=920,
+        ).pack(side="left", padx=(0, 8))
+        for val, lbl in (
+            ("none", "Alleen standaard Toon + ToonStore"),
+            ("freetoon", "FreeToon app"),
+            ("retoon", "ReToon app (Home Assistant)"),
+        ):
+            tk.Radiobutton(
+                extra_row,
+                text=lbl,
+                value=val,
+                variable=self.extra_ui_var,
+                command=self._on_extra_ui_user_changed,
+                bg="#f8fafc",
+                activebackground="#f8fafc",
+                fg="#0f172a",
+                selectcolor="#ffffff",
+                font=("Segoe UI", 9),
+            ).pack(side="left", padx=(0, 10))
+
+        self.chk_extra_ui_auto = tk.Checkbutton(
+            extra_box,
+            text="Direct na rooten ook downloaden & starten op Toon (vereist internet op Wi-Fi; laat uit om alleen de app-tegel klaar te zetten)",
+            variable=self.extra_ui_auto_switch_var,
+            command=self._on_extra_ui_user_changed,
+            bg="#f8fafc",
+            activebackground="#f8fafc",
+            fg="#334155",
+            selectcolor="#ffffff",
+            font=("Segoe UI", 8),
+            state="disabled",
+        )
+        self.chk_extra_ui_auto.pack(anchor="w", pady=(1, 1))
+
+        self.extra_ui_hint_label = tk.Label(
+            extra_box,
+            textvariable=self.extra_ui_hint_var,
+            bg="#f8fafc",
+            fg="#334155",
+            font=("Segoe UI", 8),
+            wraplength=960,
             justify="left",
-        ).pack(anchor="w", pady=(0, 4))
+            anchor="w",
+        )
+        self.extra_ui_hint_label.pack(fill="x")
 
         self.payload_editor = scrolledtext.ScrolledText(
             payload_box,
-            height=5,
+            height=4,
             bg="#ffffff",
             fg="#0f172a",
             font=("Consolas", 10),
@@ -2147,14 +2231,66 @@ class ToonRootGUI:
             if user_initiated:
                 self.set_status(f"Controle ({checked_at}): alle preflight checks zijn groen!")
 
+    def _refresh_extra_ui_controls(self) -> None:
+        ui = self.extra_ui_var.get()
+        if ui not in EXTRA_UI_INFO:
+            ui = "none"
+            self.extra_ui_var.set(ui)
+        self.extra_ui_hint_var.set(EXTRA_UI_INFO[ui])
+        if ui == "none":
+            self.extra_ui_auto_switch_var.set(False)
+            self.chk_extra_ui_auto.configure(state="disabled")
+            self.extra_ui_hint_label.configure(fg="#334155")
+        elif ui == "freetoon":
+            self.chk_extra_ui_auto.configure(state="normal")
+            self.extra_ui_hint_label.configure(fg="#1e40af")
+        else:
+            self.chk_extra_ui_auto.configure(state="normal")
+            self.extra_ui_hint_label.configure(fg="#92400e")
+
+    def _on_extra_ui_user_changed(self) -> None:
+        self._refresh_extra_ui_controls()
+        ui = self.extra_ui_var.get()
+        cur = self.payload_editor.get("1.0", "end-1c").replace("\r\n", "\n").replace("\r", "\n").strip()
+        is_root_now = any(
+            cur == build_root_payload(u, sw).strip()
+            for u in ("none", "freetoon", "retoon")
+            for sw in (False, True)
+        )
+        # Wanneer iemand FreeToon/ReToon kiest (of al op Root-payload zit), werk het Root-script direct bij
+        if ui != "none" or is_root_now:
+            self._set_root_payload()
+
     def _sync_runtime_payload_live(self, *, announce: bool = True) -> None:
         raw = self.payload_editor.get("1.0", "end-1c")
         norm = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
-        if norm == SELF_CONTAINED_ROOT_PAYLOAD.strip():
+        matched_root: tuple[str, bool] | None = None
+        for ui in ("none", "freetoon", "retoon"):
+            for sw in (False, True):
+                if norm == build_root_payload(ui, sw).strip():
+                    matched_root = (ui, sw)
+                    break
+            if matched_root is not None:
+                break
+
+        if matched_root is not None:
             active_preset = "root"
-            self.payload_mode_var.set(
-                "Actieve payload: ROOT-PAYLOAD (Toon 1 & 2 zelfvoorzienend — installeert dropbear SSH & herschreven root-fixes)"
-            )
+            ui, sw = matched_root
+            if ui == "none":
+                mode_text = "Actieve payload: ROOT-PAYLOAD (Toon 1 & 2 zelfvoorzienend — installeert dropbear SSH & herschreven root-fixes)"
+            elif ui == "freetoon":
+                mode_text = (
+                    "Actieve payload: ROOT-PAYLOAD + FREETOON (root + installeert FreeToon & start direct om)"
+                    if sw
+                    else "Actieve payload: ROOT-PAYLOAD + FREETOON APP (root + zet FreeToon-app klaar op Toon)"
+                )
+            else:
+                mode_text = (
+                    "Actieve payload: ROOT-PAYLOAD + RETOON (root + start ReToon setup voor Home Assistant)"
+                    if sw
+                    else "Actieve payload: ROOT-PAYLOAD + RETOON APP (root + zet ReToon-app voor Home Assistant klaar)"
+                )
+            self.payload_mode_var.set(mode_text)
             self.payload_mode_label.configure(bg="#fef2f2", fg="#991b1b", highlightbackground="#fecaca")
         elif norm == DEFAULT_TEST_PAYLOAD.strip():
             active_preset = "test"
@@ -2203,11 +2339,15 @@ class ToonRootGUI:
         self._append_log(f"Payload geladen uit {path}")
 
     def _set_root_payload(self) -> None:
+        ui = self.extra_ui_var.get()
+        sw = bool(self.extra_ui_auto_switch_var.get()) and ui != "none"
+        script = build_root_payload(ui, sw)
         self.payload_editor.delete("1.0", "end")
-        self.payload_editor.insert("1.0", SELF_CONTAINED_ROOT_PAYLOAD)
+        self.payload_editor.insert("1.0", script)
         self._sync_runtime_payload_live(announce=True)
+        extra_note = f" + {ui}{' (direct starten)' if sw else ' app'}" if ui != "none" else ""
         self._append_log(
-            "Zelfvoorzienende Root-payload (Toon 1 & 2) ingesteld — gebruikt lokaal gebundelde dropbear IPK's & toon_apply_root.sh."
+            f"Zelfvoorzienende Root-payload (Toon 1 & 2{extra_note}) ingesteld — gebruikt lokaal gebundelde pakketten & toon_apply_root.sh."
         )
 
     def _set_test_payload(self) -> None:
@@ -2309,7 +2449,7 @@ class ToonRootGUI:
     def _show_credits(self) -> None:
         dlg = tk.Toplevel(self.root)
         dlg.title("Credits & Bronnen")
-        dlg.geometry("720x420")
+        dlg.geometry("740x560")
         dlg.transient(self.root)
 
         wrap = ttk.Frame(dlg, padding=14)
@@ -2343,8 +2483,8 @@ class ToonRootGUI:
 
         ttk.Label(
             wrap,
-            text="Zelfgeschreven root-scripts in toon_root/assets/ (toon_apply_root.sh & tsc_helper.sh); gebundelde pakketten: dropbear (qb2 & nxt), toonstore en cacert.pem.",
-            wraplength=670,
+            text="Zelfgeschreven root-scripts in toon_root/assets/ (toon_apply_root.sh & tsc_helper.sh); gebundelde pakketten: dropbear (qb2 & nxt), toonstore, freetoon, retoon en cacert.pem.",
+            wraplength=690,
             foreground="#475569",
         ).pack(anchor="w", pady=(8, 4))
 
@@ -3320,6 +3460,11 @@ class ToonRootGUI:
                 self.auto_save_key_var.set(data["auto_save_key"])
             if data.get("router_mode") in ("unifi", "manual"):
                 self.router_mode_var.set(data["router_mode"])
+            if data.get("extra_ui") in ("none", "freetoon", "retoon"):
+                self.extra_ui_var.set(data["extra_ui"])
+            if isinstance(data.get("extra_ui_auto_switch"), bool):
+                self.extra_ui_auto_switch_var.set(data["extra_ui_auto_switch"])
+            self._refresh_extra_ui_controls()
         finally:
             self._loading_settings = False
 
@@ -3497,6 +3642,8 @@ class ToonRootGUI:
             "wifi_band": self.wifi_band_var.get().strip(),
             "auto_save_key": bool(self.auto_save_key_var.get()),
             "router_mode": self.router_mode_var.get(),
+            "extra_ui": self.extra_ui_var.get(),
+            "extra_ui_auto_switch": bool(self.extra_ui_auto_switch_var.get()),
         }
         try:
             with open(self._settings_path, "w", encoding="utf-8") as fh:

@@ -68,6 +68,7 @@ Kies bovenaan één van de twee opties:
 ### Stap 3 — Servers starten & Toon rooten
 1. Klik op **Start DNS + 31080/Payload** (en eventueel op **Zelftest Servers** om te testen of DNS, `:31080` en de Payload-poort lokaal werken).
 2. Wil je eerst veilig controleren of de command-injection op jouw Toon binnenkomt? Laat dan **Test-payload (scherm + herstart GUI)** staan. Voor het echte rooten klik je op **Root-payload (Toon 1 & 2, zelfvoorzienend)**.
+   - Optioneel kun je daaronder meteen kiezen om **FreeToon** (snelle, moderne LVGL-interface voor iedereen, 100% omkeerbaar) of **ReToon** (**vooral interessant als je al Home Assistant gebruikt in huis** — wandpaneel met HA-dashboards, MQTT en Z-Wave JS; volgens de makers nog in testfase) als ToonStore-app mee te installeren, en optioneel direct na het rooten te laten starten.
 3. Verbind je Toon met het ingestelde Wi-Fi:
    - **Nog niet geactiveerde Toon (activatiewizard):** klik op *Activeren*, vul een willekeurige code van 10 tekens in (zo nodig herhalen), accepteer het scherm met lege instellingen, **wacht 10 seconden en haal even de stroom eraf**. Na herstart druk je rechtsboven op *Klaar*/*Finish*, en ga je naar **Instellingen → Software**.
    - **Al geactiveerde Toon:** ga op de Toon naar **Instellingen → Software** (of herstart eerst de Toon).
@@ -97,7 +98,7 @@ Alle benodigde root-scripts in deze repo zijn zelfgeschreven in POSIX `sh` voor 
 - [toon_root/http_servers.py](toon_root/http_servers.py) — fake Service Center (`31080`) + Payload/Asset-webserver (`8081` of automatisch een vrije TCP-poort). Zorgt ook voor Unix LF-regeleindes en transparante caching van `resources-<arch>-<versie>.zip` in `%USERPROFILE%\.toon_root_cache`.
 - [toon_root/assets/toon_apply_root.sh](toon_root/assets/toon_apply_root.sh) — installeert vanaf je eigen laptop-server `dropbear` (voor Toon 1 `qb2` of Toon 2 `nxt`), zet wachtwoord `toon`, schakelt Quby-VPN en telemetrie uit, werkt `/etc/chrony.conf`, `/etc/hosts`, CA-certificaten en ToonStore bij, en installeert de helperdaemon.
 - [toon_root/assets/tsc_helper.sh](toon_root/assets/tsc_helper.sh) — beknopte `/usr/bin/tsc`-daemon voor `/tmp/tsc.command` (ToonStore installatie/verwijdering, Toon 2 sensoren naar `/qmf/www/tsc/sensors`, SSH-firewallbewaking).
-- De overige binaire/statische assets in [toon_root/assets/](toon_root/assets/) zijn de twee `dropbear_*.ipk`-pakketten, `toonstore.tar.gz` (`5.2.3`) en `cacert.pem`.
+- De overige binaire/statische assets in [toon_root/assets/](toon_root/assets/) zijn de twee `dropbear_*.ipk`-pakketten, `toonstore.tar.gz` (`5.2.3`), `freetoon.tar.gz` (`1.0.9`), `retoon.tar.gz` (`1.0.18`) en `cacert.pem`.
 
 Voor het draaien van de unit tests:
 
@@ -114,3 +115,5 @@ Deze tool bouwt voort op het werk en onderzoek van de Toon-community:
 - **timkoers/Root-A-Toon** — oorspronkelijke Service Center-injectie en `dropbear`-pakketten: [https://github.com/timkoers/Root-A-Toon](https://github.com/timkoers/Root-A-Toon)
 - **ToonSoftwareCollective/Root-A-Toon-USB-Stick** — activatieflow, `/rsrc/log`-feedback en Toon 1/2-documentatie: [https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick](https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick)
 - **ToonSoftwareCollective/Root-A-Toon** — ToonStore en het Toon-mod-ecosysteem: [https://github.com/ToonSoftwareCollective/Root-A-Toon](https://github.com/ToonSoftwareCollective/Root-A-Toon)
+- **ToonSoftwareCollective/freetoon** — FreeToon launcher & moderne C/LVGL-interface: [https://github.com/ToonSoftwareCollective/freetoon](https://github.com/ToonSoftwareCollective/freetoon)
+- **ToonSoftwareCollective/ReToon** — ReToon Home Assistant wandpaneel-OS: [https://github.com/ToonSoftwareCollective/ReToon](https://github.com/ToonSoftwareCollective/ReToon)

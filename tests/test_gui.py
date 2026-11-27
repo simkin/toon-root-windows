@@ -199,6 +199,28 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertEqual(str(gui.btn_test_payload.cget("style")), "Primary.TButton")
                     self.assertEqual(str(gui.btn_diag_payload.cget("style")), "TButton")
 
+                    # FreeToon & ReToon opties bij Root-payload inclusief Home Assistant toelichting
+                    self.assertEqual(str(gui.chk_extra_ui_auto.cget("state")), "disabled")
+                    gui.extra_ui_var.set("retoon")
+                    gui._on_extra_ui_user_changed()
+                    self.assertEqual(str(gui.chk_extra_ui_auto.cget("state")), "normal")
+                    self.assertIn("Home Assistant", gui.extra_ui_hint_var.get())
+                    self.assertIn('"retoon" "0"', gui.payload_editor.get("1.0", "end-1c"))
+                    self.assertIn("RETOON APP", gui.payload_mode_var.get())
+                    self.assertEqual(str(gui.btn_root_payload.cget("style")), "Primary.TButton")
+
+                    gui.extra_ui_var.set("freetoon")
+                    gui.extra_ui_auto_switch_var.set(True)
+                    gui._on_extra_ui_user_changed()
+                    self.assertIn('"freetoon" "1"', gui.payload_editor.get("1.0", "end-1c"))
+                    self.assertIn("FREETOON", gui.payload_mode_var.get())
+                    self.assertIn("https://github.com/ToonSoftwareCollective/freetoon", dict(CREDITS_REPOS).values())
+                    self.assertIn("https://github.com/ToonSoftwareCollective/ReToon", dict(CREDITS_REPOS).values())
+
+                    gui.extra_ui_var.set("none")
+                    gui._on_extra_ui_user_changed()
+                    self.assertEqual(str(gui.chk_extra_ui_auto.cget("state")), "disabled")
+
                     # Live payload sync updates draaiende ToonRootRuntime direct
                     fake_rt = ToonRootRuntime(
                         laptop_ip="192.168.99.20",
