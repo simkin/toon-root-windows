@@ -1284,7 +1284,7 @@ class ToonRootGUI:
             extra_box,
             text="Direct na rooten ook downloaden & starten op Toon (vereist internet op Wi-Fi; laat uit om alleen de app-tegel klaar te zetten)",
             variable=self.extra_ui_auto_switch_var,
-            command=self._on_extra_ui_user_changed,
+            command=self._on_extra_ui_auto_switch_changed,
             bg="#f8fafc",
             activebackground="#f8fafc",
             fg="#334155",
@@ -2279,11 +2279,20 @@ class ToonRootGUI:
             "bundled": "gebundeld",
         }
         parts = []
+        sources: list[str] = []
         for app_key, app_label in (("freetoon", "FreeToon"), ("retoon", "ReToon")):
             info = get_extra_app_info(app_key, prefer_latest=prefer)
-            src = src_labels.get(info.get("source", "bundled"), info.get("source", ""))
+            src_key = info.get("source", "bundled")
+            sources.append(src_key)
+            src = src_labels.get(src_key, src_key)
             parts.append(f"{app_label}: v{info['version']} ({info['date']}, {src})")
         self.extra_app_versions_var.set("  |  ".join(parts))
+        if all(s == "online" for s in sources):
+            self.extra_app_versions_label.configure(fg="#15803d")
+        elif prefer and any(s == "bundled" for s in sources) and self._extra_apps_checked_online:
+            self.extra_app_versions_label.configure(fg="#b45309")
+        else:
+            self.extra_app_versions_label.configure(fg="#1e40af")
 
     def _refresh_extra_app_versions_async(self, *, force: bool = False) -> None:
         if self._extra_fetch_busy:
@@ -2294,7 +2303,16 @@ class ToonRootGUI:
         self.btn_refresh_extra_apps.configure(state="disabled", text="Ophalen...")
 
         def _work() -> list[tuple[bool, dict[str, str], str]]:
-            return [fetch_latest_extra_app("freetoon"), fetch_latest_extra_app("retoon")]
+            out: list[tuple[bool, dict[str, str], str]] = []
+            for app_name in ("freetoon", "retoon"):
+                try:
+                    out.append(fetch_latest_extra_app(app_name))
+                except Exception as exc:
+                    fb = get_extra_app_info(app_name, prefer_latest=True)
+                    out.append(
+                        (False, fb, f"Onverwachte fout bij ophalen {app_name} ({exc}); fallback naar v{fb['version']}")
+                    )
+            return out
 
         def _done(results: list[tuple[bool, dict[str, str], str]]) -> None:
             self._extra_fetch_busy = False
@@ -2307,8 +2325,22 @@ class ToonRootGUI:
             except tk.TclError:
                 return
             self._update_extra_app_versions_label()
+            failed_msgs: list[str] = []
             for ok, _meta, msg in results:
-                self._append_log(msg if ok else f"[Info] {msg}")
+                self._append_log(msg if ok else f"[Fallback] {msg}")
+                if not ok:
+                    failed_msgs.append(msg)
+            if failed_msgs:
+                self.set_status("GitHub versiecheck deels mislukt — automatische fallback naar cache/gebundeld actief.")
+                if force:
+                    messagebox.showwarning(
+                        "Kon nieuwste versie niet ophalen",
+                        "Het ophalen van de nieuwste FreeToon/ReToon release vanaf GitHub is mislukt:\n\n- "
+                        + "\n- ".join(failed_msgs)
+                        + "\n\nGeen probleem: de tool valt automatisch terug op de lokaal gecachte of gebundelde versie.",
+                    )
+            elif force:
+                self.set_status("Nieuwste FreeToon & ReToon versies geverifieerd.")
 
         def _runner() -> None:
             res = _work()
@@ -2319,6 +2351,25 @@ class ToonRootGUI:
             name="ExtraAppsRefresh",
             daemon=True,
         ).start()
+
+    def _on_extra_ui_auto_switch_changed(self) -> None:
+        ui = self.extra_ui_var.get()
+        if ui == "retoon" and self.extra_ui_auto_switch_var.get():
+            proceed = messagebox.askyesno(
+                "ReToon direct downloaden & starten?",
+                "Je hebt gekozen om ReToon meteen na het rooten automatisch te downloaden en te starten.\n\n"
+                "• ReToon is vooral interessant als je al Home Assistant in huis gebruikt en is volgens de makers nog in testfase (nog niet op een echte cv-ketel getest).\n"
+                "• De Toon moet tijdens deze stap werkend internet hebben (download ca. 13 MB op Toon 1 / ca. 29 MB op Toon 2) en herstart naar ReToon OS.\n\n"
+                "Wil je direct overschakelen? (Kies 'Nee' om alleen veilig de ReToon-app klaar te zetten op het Toon-scherm.)",
+            )
+            if not proceed:
+                self.extra_ui_auto_switch_var.set(False)
+                self._append_log("Direct opstarten van ReToon uitgeschakeld; alleen veilige app-tegel wordt klaargezet.")
+        elif ui == "freetoon" and self.extra_ui_auto_switch_var.get():
+            self._append_log(
+                "FreeToon direct starten ingeschakeld (vereist internet op test-Wi-Fi; bij fout blijft standaard Toon-UI intact)."
+            )
+        self._on_extra_ui_user_changed()
 
     def _on_prefer_latest_changed(self) -> None:
         prefer = bool(self.prefer_latest_extra_var.get())

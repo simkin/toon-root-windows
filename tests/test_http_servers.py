@@ -138,6 +138,7 @@ class HttpServersTests(unittest.TestCase):
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
             for rel, mode, data in (
                 ("ToonSoftwareCollective-ReToon-abc/retoon.sh", 0o644, b"#!/bin/sh\necho ok\n"),
+                ("ToonSoftwareCollective-ReToon-abc/RetoonApp.qml", 0o644, b"import QtQuick 2.1\n"),
                 ("ToonSoftwareCollective-ReToon-abc/version.txt", 0o644, b"1.0.99\n"),
                 ("ToonSoftwareCollective-ReToon-abc/img/huge.png", 0o644, b"\x89PNGDUMMY"),
             ):
@@ -195,6 +196,65 @@ class HttpServersTests(unittest.TestCase):
             info = get_extra_app_info("retoon", prefer_latest=True)
             self.assertEqual(info["version"], "1.0.99")
             self.assertEqual(info["date"], "2026-12-01")
+
+            # Rate-limit (HTTP 429) houdt bestaande geldige cache heel en geeft nette melding
+            def fake_ratelimit(url, headers=None, timeout=15.0):
+                resp = MagicMock()
+                resp.status_code = 429
+                err = requests.HTTPError("429 Too Many Requests", response=resp)
+                resp.raise_for_status.side_effect = err
+                return resp
+
+            with patch("toon_root.http_servers.requests.get", side_effect=fake_ratelimit):
+                ok_rl, rl_meta, rl_msg = fetch_latest_extra_app("retoon")
+                self.assertFalse(ok_rl)
+                self.assertIn("rate-limit", rl_msg)
+                self.assertEqual(rl_meta["version"], "1.0.99")
+
+            # Corrupt cache op schijf wordt automatisch opgeruimd en valt terug op gebundeld
+            (Path(tmpdir) / "retoon-latest.tar.gz").write_bytes(b"corrupt-not-gzip")
+            with patch("toon_root.http_servers.requests.get", side_effect=requests.ConnectionError("offline")):
+                fb_rt2 = ToonRootRuntime(
+                    laptop_ip="192.168.99.10",
+                    payload_port=8081,
+                    payload_cmd="echo hi",
+                    log_fn=lambda _: None,
+                    status_fn=lambda _: None,
+                    prefer_latest_extra_apps=True,
+                )
+                c2, _, d2 = fb_rt2.dispatch_payload("/assets/retoon-version.txt", "192.168.99.77")
+                self.assertEqual(c2, 200)
+                self.assertEqual(d2.decode("utf-8").strip(), "1.0.18")
+                self.assertFalse((Path(tmpdir) / "retoon-latest.tar.gz").exists())
+
+            # Tarbomb (../pad) en ontbrekende kernbestanden worden afgewezen -> gebundelde fallback
+            for bad_name, bad_payload in (
+                ("../evil.txt", b"boom"),
+                ("ToonSoftwareCollective-ReToon-x/README.md", b"no-app-files"),
+            ):
+                bad_buf = io.BytesIO()
+                with tarfile.open(fileobj=bad_buf, mode="w:gz") as btf:
+                    bti = tarfile.TarInfo(bad_name)
+                    bti.size = len(bad_payload)
+                    btf.addfile(bti, io.BytesIO(bad_payload))
+                bad_raw = bad_buf.getvalue()
+
+                def fake_bad_tar(url, headers=None, timeout=15.0):
+                    resp = MagicMock()
+                    resp.raise_for_status = lambda: None
+                    if "releases" in url:
+                        resp.json.return_value = [
+                            {"tag_name": "9.9.9", "draft": False, "published_at": "2026-12-05T00:00:00Z", "tarball_url": "https://example.invalid/bad.tar.gz"}
+                        ]
+                    else:
+                        resp.content = bad_raw
+                    return resp
+
+                with patch("toon_root.http_servers.requests.get", side_effect=fake_bad_tar):
+                    ok_bad, bad_meta, _ = fetch_latest_extra_app("retoon")
+                    self.assertFalse(ok_bad)
+                    self.assertEqual(bad_meta["version"], "1.0.18")
+                    self.assertEqual(bad_meta["source"], "bundled")
 
             # Fallback naar gebundeld wanneer offline & zonder cache
             with tempfile.TemporaryDirectory() as empty_cache, patch(

@@ -197,26 +197,42 @@ install_bundled_qml_app() {
     OPKG_REMOVE="${2:-0}"
     [ -n "$ASSET_BASE_URL" ] || return 1
     VER=$(curl -fNks --connect-timeout 3 --max-time 6 "${ASSET_BASE_URL}/${APP}-version.txt" | tr -d '\r\n')
-    [ -n "$VER" ] || return 1
+    case "$VER" in
+        "" | *[!A-Za-z0-9._-]*)
+            log_msg "[WARN] Invalid version string for ${APP}"
+            return 1
+            ;;
+    esac
 
     TMP_APP_DIR="/tmp/${APP}-install"
     rm -rf "$TMP_APP_DIR"
-    mkdir -p "$TMP_APP_DIR"
+    mkdir -p "$TMP_APP_DIR" /qmf/qml/apps
     if curl -fNks --connect-timeout 3 --max-time 20 "${ASSET_BASE_URL}/${APP}.tar.gz" -o "${TMP_APP_DIR}/${APP}.tar.gz" && \
        tar -xzf "${TMP_APP_DIR}/${APP}.tar.gz" -C "$TMP_APP_DIR"; then
-        if [ "$OPKG_REMOVE" = "1" ] && opkg list-installed "$APP" 2>/dev/null | grep -q "$APP"; then
-            opkg remove "$APP" >> "$LOG_FILE" 2>&1
-        fi
-        rm -rf "/qmf/qml/apps/${APP}"*
+        rm -f "${TMP_APP_DIR}/${APP}.tar.gz"
         APPDIR=$(find "$TMP_APP_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-        if [ -n "$APPDIR" ]; then
-            mv "$APPDIR" "/qmf/qml/apps/${APP}-${VER}"
-            chmod +x "/qmf/qml/apps/${APP}-${VER}"/*.sh 2>/dev/null || true
-            ln -s "/qmf/qml/apps/${APP}-${VER}" "/qmf/qml/apps/${APP}"
-            rm -rf "$TMP_APP_DIR"
-            log_msg "Installed bundled ${APP} (${VER})"
-            return 0
+        if [ -n "$APPDIR" ] && [ -n "$(find "$APPDIR" -maxdepth 1 \( -name '*.qml' -o -name '*.sh' \) 2>/dev/null | head -n 1)" ]; then
+            FREE_KB=$(df -k /qmf/qml/apps 2>/dev/null | tail -n 1 | awk '{print $4}')
+            if [ -n "$FREE_KB" ] && [ "$FREE_KB" -lt 128 ] 2>/dev/null; then
+                log_msg "[WARN] Very little free space on /qmf/qml/apps (${FREE_KB} KB) for ${APP}"
+            fi
+            if [ "$OPKG_REMOVE" = "1" ] && opkg list-installed "$APP" 2>/dev/null | grep -q "$APP"; then
+                opkg remove "$APP" >> "$LOG_FILE" 2>&1
+            fi
+            rm -rf "/qmf/qml/apps/${APP}"*
+            if mv "$APPDIR" "/qmf/qml/apps/${APP}-${VER}"; then
+                chmod +x "/qmf/qml/apps/${APP}-${VER}"/*.sh 2>/dev/null || true
+                ln -s "/qmf/qml/apps/${APP}-${VER}" "/qmf/qml/apps/${APP}"
+                rm -rf "$TMP_APP_DIR"
+                log_msg "Installed ${APP} (${VER})"
+                return 0
+            fi
+            log_msg "[WARN] Failed to move ${APP} into /qmf/qml/apps"
+        else
+            log_msg "[WARN] Extracted ${APP} archive appears incomplete"
         fi
+    else
+        log_msg "[WARN] Download or extraction failed for ${APP}"
     fi
     rm -rf "$TMP_APP_DIR"
     return 1
@@ -256,7 +272,10 @@ install_ui_mods_and_toonstore() {
 install_extra_ui_app() {
     case "$EXTRA_UI" in
         freetoon|retoon)
-            install_bundled_qml_app "$EXTRA_UI" 0 || log_msg "[WARN] Could not install bundled ${EXTRA_UI} app"
+            if [ "$VERS_MAJOR" -lt 4 ] || { [ "$VERS_MAJOR" -eq 4 ] && [ "$VERS_MINOR" -lt 16 ]; }; then
+                log_msg "[INFO] Firmware ${RUNNINGVERSION:-unknown} (<4.16) may use Qt4; preparing ${EXTRA_UI} scripts safely"
+            fi
+            install_bundled_qml_app "$EXTRA_UI" 0 || log_msg "[WARN] Could not install ${EXTRA_UI} app (SSH/stock Toon still works)"
             ;;
         *)
             return 0
@@ -269,21 +288,44 @@ trigger_extra_ui_switch() {
     case "$EXTRA_UI" in
         freetoon)
             SCRIPT="/qmf/qml/apps/freetoon/freetoon.sh"
-            [ -s "$SCRIPT" ] || return 0
+            if [ ! -s "$SCRIPT" ]; then
+                log_msg "[WARN] FreeToon launcher script missing; keeping stock Toon GUI"
+                return 0
+            fi
             log_msg "Scheduling FreeToon download & UI switch (runs detached in 8s)..."
             (
+                LOCK="/tmp/freetoon_setup.lock"
+                mkdir "$LOCK" 2>/dev/null || exit 0
+                trap 'rm -rf "$LOCK"' EXIT
                 sleep 8
-                /bin/sh "$SCRIPT" >/var/log/freetoon-setup.log 2>&1
+                if ! /bin/sh "$SCRIPT" >/var/log/freetoon-setup.log 2>&1; then
+                    notify_ui "FreeToon install failed (check internet or /var/log/freetoon-setup.log)"
+                    init q >/dev/null 2>&1 || true
+                fi
             ) </dev/null >/dev/null 2>&1 &
             ;;
         retoon)
             SCRIPT="/qmf/qml/apps/retoon/retoon.sh"
-            [ -s "$SCRIPT" ] || return 0
+            if [ ! -s "$SCRIPT" ]; then
+                log_msg "[WARN] ReToon launcher script missing; keeping stock Toon GUI"
+                return 0
+            fi
             log_msg "Scheduling ReToon download & setup (runs detached in 8s)..."
             (
+                LOCK="/tmp/retoon_setup.lock"
+                mkdir "$LOCK" 2>/dev/null || exit 0
+                trap 'rm -rf "$LOCK"' EXIT
                 sleep 8
                 printf '%s' "$([ "$ARCH" = "nxt" ] && echo toon2 || echo toon1)" > /tmp/retoon.board
-                /bin/sh "$SCRIPT" install >/var/log/retoon-setup.log 2>&1
+                if [ "$ARCH" = "qb2" ]; then
+                    DATA_FREE_KB=$(df -k /mnt/data 2>/dev/null | tail -n 1 | awk '{print $4}')
+                    if [ -n "$DATA_FREE_KB" ] && [ "$DATA_FREE_KB" -lt 18000 ] 2>/dev/null; then
+                        /bin/sh "$SCRIPT" cleanup >/var/log/retoon-setup.log 2>&1 || true
+                    fi
+                fi
+                if ! /bin/sh "$SCRIPT" install >>/var/log/retoon-setup.log 2>&1; then
+                    notify_ui "ReToon install failed (check space/internet or /var/log/retoon-setup.log)"
+                fi
             ) </dev/null >/dev/null 2>&1 &
             ;;
     esac

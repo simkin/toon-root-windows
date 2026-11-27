@@ -64,11 +64,14 @@ toonstore_install() {
         mkdir -p "/tmp/${APP}-${APPVERSION}"
         if curl -NLks --connect-timeout 3 --max-time 30 "https://api.github.com/repos/ToonSoftwareCollective/${APP}/tarball/${APPVERSION}" -o "/tmp/${APP}-${APPVERSION}/${APP}.tar.gz" && \
            tar -xzf "/tmp/${APP}-${APPVERSION}/${APP}.tar.gz" -C "/tmp/${APP}-${APPVERSION}"; then
-            toonstore_remove "$APP"
+            rm -f "/tmp/${APP}-${APPVERSION}/${APP}.tar.gz"
             APPDIR=$(find "/tmp/${APP}-${APPVERSION}" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-            if [ -n "$APPDIR" ]; then
-                mv "$APPDIR" "/qmf/qml/apps/${APP}-${APPVERSION}"
-                ln -s "/qmf/qml/apps/${APP}-${APPVERSION}" "/qmf/qml/apps/${APP}"
+            if [ -n "$APPDIR" ] && [ -e "$APPDIR" ]; then
+                toonstore_remove "$APP"
+                if mv "$APPDIR" "/qmf/qml/apps/${APP}-${APPVERSION}"; then
+                    chmod +x "/qmf/qml/apps/${APP}-${APPVERSION}"/*.sh 2>/dev/null || true
+                    ln -s "/qmf/qml/apps/${APP}-${APPVERSION}" "/qmf/qml/apps/${APP}"
+                fi
             fi
         fi
         rm -rf "/tmp/${APP}-${APPVERSION}"
@@ -157,8 +160,11 @@ while true; do
                     case "$APP_NAME" in
                         *..* | */* | "" ) ;;
                         *)
-                            [ -s "/qmf/qml/apps/${APP_NAME}/${APP_NAME}.sh" ] && \
+                            if [ -s "/qmf/qml/apps/${APP_NAME}/${APP_NAME}.sh" ]; then
                                 /bin/sh "/qmf/qml/apps/${APP_NAME}/${APP_NAME}.sh" >/dev/null 2>&1 &
+                            else
+                                printf '[tsc] external script not found: %s\n' "$APP_NAME"
+                            fi
                             ;;
                     esac
                     ;;

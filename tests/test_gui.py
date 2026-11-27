@@ -219,6 +219,19 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertIn("RETOON APP", gui.payload_mode_var.get())
                     self.assertEqual(str(gui.btn_root_payload.cget("style")), "Primary.TButton")
 
+                    # ReToon auto-switch vraagt om expliciete bevestiging ter bescherming
+                    gui.extra_ui_auto_switch_var.set(True)
+                    with patch("toon_root.gui.messagebox.askyesno", return_value=False):
+                        gui._on_extra_ui_auto_switch_changed()
+                    self.assertFalse(gui.extra_ui_auto_switch_var.get())
+                    self.assertIn('"retoon" "0"', gui.payload_editor.get("1.0", "end-1c"))
+                    gui.extra_ui_auto_switch_var.set(True)
+                    with patch("toon_root.gui.messagebox.askyesno", return_value=True):
+                        gui._on_extra_ui_auto_switch_changed()
+                    self.assertTrue(gui.extra_ui_auto_switch_var.get())
+                    self.assertIn('"retoon" "1"', gui.payload_editor.get("1.0", "end-1c"))
+                    gui.extra_ui_auto_switch_var.set(False)
+
                     gui.extra_ui_var.set("freetoon")
                     gui.extra_ui_auto_switch_var.set(True)
                     gui._on_extra_ui_user_changed()
