@@ -176,6 +176,7 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertIn("dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk", root_txt)
                     self.assertIn("dropbear_2015.71-r0_qb2.ipk", root_txt)
                     self.assertIn(f"{PAYLOAD_BASE_URL_TOKEN}/assets/update-rooted.sh", root_txt)
+                    self.assertIn("TOON_LOCAL_ASSETS_URL", root_txt)
                     self.assertIn("ROOT-PAYLOAD", gui.payload_mode_var.get())
                     self.assertIn("https://github.com/timkoers/Root-A-Toon", dict(CREDITS_REPOS).values())
                     self.assertIn(

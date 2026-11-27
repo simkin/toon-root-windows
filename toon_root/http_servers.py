@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
+
+import requests
 
 from toon_root.protocol import (
     make_activation_info_response,
@@ -19,10 +23,19 @@ from toon_root.protocol import (
 MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB
 PAYLOAD_BASE_URL_TOKEN = "__PAYLOAD_BASE_URL__"
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+CACHE_DIR = Path(os.path.expanduser("~")) / ".toon_root_cache"
+RESOURCE_ZIP_RE = re.compile(r"^resources-(qb2|nxt)-\d+\.\d+\.\d+\.zip$")
+RESOURCE_UPSTREAM_BASE = "https://raw.githubusercontent.com/ToonSoftwareCollective/resourcefiles/main"
 BUNDLED_ASSETS: dict[str, str] = {
     "dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk": "application/octet-stream",
     "dropbear_2015.71-r0_qb2.ipk": "application/octet-stream",
     "update-rooted.sh": "text/x-shellscript; charset=utf-8",
+    "tsc": "text/x-shellscript; charset=utf-8",
+    "tsc.md5": "text/plain; charset=utf-8",
+    "toonstore.tar.gz": "application/gzip",
+    "toonstore-version.txt": "text/plain; charset=utf-8",
+    "cacert.pem": "application/x-pem-file",
+    "cacert.pem.sha256": "text/plain; charset=utf-8",
 }
 
 
@@ -205,11 +218,43 @@ class ToonRootRuntime:
         normalized = raw_cmd.replace("\r\n", "\n").replace("\r", "\n").rstrip()
         return normalized.replace(PAYLOAD_BASE_URL_TOKEN, base_url) + "\n"
 
+    def _resolve_or_cache_resource_zip(self, asset_name: str) -> bytes | None:
+        """Zoek resources-<arch>-<ver>.zip lokaal (assets/cache) of haal eenmalig op via laptop."""
+        for base_dir in (ASSETS_DIR, CACHE_DIR):
+            candidate = base_dir / asset_name
+            if candidate.is_file():
+                try:
+                    return candidate.read_bytes()
+                except OSError:
+                    pass
+
+        try:
+            resp = requests.get(f"{RESOURCE_UPSTREAM_BASE}/{asset_name}", timeout=15.0)
+            if resp.status_code == 200 and resp.content.startswith(b"PK"):
+                try:
+                    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                    tmp_path = CACHE_DIR / f"{asset_name}.tmp"
+                    tmp_path.write_bytes(resp.content)
+                    tmp_path.replace(CACHE_DIR / asset_name)
+                except OSError:
+                    pass
+                self.log(f"Firmware-resource lokaal gecachet op laptop: {asset_name}")
+                return resp.content
+        except requests.RequestException:
+            pass
+        return None
+
     def build_payload_response(self, path: str) -> tuple[int, str, bytes, str | None]:
         """Bouw HTTP-response voor /payload.sh of lokaal gebundelde /assets/* bestanden."""
         clean_path = (path or "/").split("?", 1)[0]
         if clean_path.startswith("/assets/"):
             asset_name = clean_path[len("/assets/") :]
+            if RESOURCE_ZIP_RE.match(asset_name):
+                zip_bytes = self._resolve_or_cache_resource_zip(asset_name)
+                if zip_bytes is None:
+                    return 404, "text/plain; charset=utf-8", b"Resource ZIP Not Found", asset_name
+                return 200, "application/zip", zip_bytes, asset_name
+
             ctype = BUNDLED_ASSETS.get(asset_name)
             asset_path = ASSETS_DIR / asset_name
             if not ctype or not asset_path.is_file():
@@ -218,7 +263,7 @@ class ToonRootRuntime:
                 data = asset_path.read_bytes()
             except OSError:
                 return 500, "text/plain; charset=utf-8", b"Asset Read Error", asset_name
-            if asset_name.endswith(".sh"):
+            if asset_name.endswith(".sh") or asset_name == "tsc":
                 text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
                 data = text.encode("utf-8")
             return 200, ctype, data, asset_name

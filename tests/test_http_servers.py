@@ -1,6 +1,10 @@
+import hashlib
 import json
 import socket
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from toon_root.http_servers import (
     BUNDLED_ASSETS,
@@ -80,14 +84,43 @@ class HttpServersTests(unittest.TestCase):
         self.assertIn("http://192.168.99.10:8081/assets/update-rooted.sh", rendered)
         self.assertTrue(runtime.payload_delivered)
 
-        # 7. Gebundelde assets (Toon 1 & 2 dropbear + update-rooted.sh) en path-traversal blokkade
+        # 7. Gebundelde assets (dropbear, update-rooted.sh, tsc, toonstore, cacert) en path-traversal blokkade
+        asset_bytes: dict[str, bytes] = {}
         for asset_name in BUNDLED_ASSETS:
             acode, actype, adata = runtime.dispatch_payload(f"/assets/{asset_name}", "192.168.99.77")
             self.assertEqual(acode, 200, msg=f"Asset ontbreekt: {asset_name}")
-            self.assertGreater(len(adata), 1000)
-            if asset_name.endswith(".sh"):
+            self.assertGreater(len(adata), 2, msg=f"Asset te klein: {asset_name}")
+            asset_bytes[asset_name] = adata
+            if asset_name.endswith(".sh") or asset_name == "tsc":
                 self.assertIn("text/x-shellscript", actype)
                 self.assertNotIn(b"\r", adata)
+
+        self.assertIn("TOON_LOCAL_ASSETS_URL", asset_bytes["update-rooted.sh"].decode("utf-8"))
+        self.assertEqual(
+            hashlib.md5(asset_bytes["tsc"]).hexdigest(),
+            asset_bytes["tsc.md5"].decode("utf-8").strip().split()[0],
+        )
+        self.assertEqual(
+            hashlib.sha256(asset_bytes["cacert.pem"]).hexdigest(),
+            asset_bytes["cacert.pem.sha256"].decode("utf-8").strip().split()[0],
+        )
+
+        # Firmware resources-<arch>-<ver>.zip cache/proxy test + ongeldige bestandsnamen blokkeren
+        with tempfile.TemporaryDirectory() as tmpdir, patch(
+            "toon_root.http_servers.CACHE_DIR", Path(tmpdir)
+        ), patch("toon_root.http_servers.requests.get") as mock_get:
+            fake_zip = MagicMock(status_code=200, content=b"PK\x03\x04dummyzip")
+            mock_get.return_value = fake_zip
+            zcode, ztype, zdata = runtime.dispatch_payload("/assets/resources-nxt-5.49.16.zip", "192.168.99.77")
+            self.assertEqual(zcode, 200)
+            self.assertEqual(ztype, "application/zip")
+            self.assertEqual(zdata, b"PK\x03\x04dummyzip")
+            self.assertTrue((Path(tmpdir) / "resources-nxt-5.49.16.zip").is_file())
+            # Tweede aanvraag komt uit lokale cache zonder nieuw netwerkverzoek
+            zcode2, _, zdata2 = runtime.dispatch_payload("/assets/resources-nxt-5.49.16.zip", "192.168.99.77")
+            self.assertEqual(zcode2, 200)
+            self.assertEqual(zdata2, b"PK\x03\x04dummyzip")
+            mock_get.assert_called_once()
 
         bad_code, _, _ = runtime.dispatch_payload("/assets/../gui.py", "192.168.99.77")
         self.assertEqual(bad_code, 404)

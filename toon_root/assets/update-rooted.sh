@@ -179,7 +179,14 @@ editTenantSettingsFile(){
 
 checkCApem() {
         UPDATECA=false
-        SHA256ONLINE=`curl -Nks https://curl.se/ca/cacert.pem.sha256 | cut -d\  -f1`
+        CA_SHA_URL="https://curl.se/ca/cacert.pem.sha256"
+        CA_PEM_URL="https://curl.se/ca/cacert.pem"
+        if [ -n "$TOON_LOCAL_ASSETS_URL" ]
+        then
+                CA_SHA_URL="$TOON_LOCAL_ASSETS_URL/cacert.pem.sha256"
+                CA_PEM_URL="$TOON_LOCAL_ASSETS_URL/cacert.pem"
+        fi
+        SHA256ONLINE=`curl -Nks --connect-timeout 2 --max-time 8 "$CA_SHA_URL" | cut -d\  -f1`
         SHA256CURRENT='false'
         if [ -f /usr/local/share/ca-certificates/mozilla.crt ]
         then
@@ -188,7 +195,7 @@ checkCApem() {
         if [ !  "$SHA256CURRENT" == "$SHA256ONLINE" ] && [ -n "$SHA256ONLINE" ]
         then
                 echo "There is a new version of the Mozilla CA pem file. Downloading it!"
-                /usr/bin/curl -Nks https://curl.se/ca/cacert.pem -o /tmp/mozilla.crt
+                /usr/bin/curl -Nks --connect-timeout 2 --max-time 15 "$CA_PEM_URL" -o /tmp/mozilla.crt
                 SHA256NEW=`/usr/bin/sha256sum /tmp/mozilla.crt | cut -d\  -f1`
                 if [ "$SHA256ONLINE" == "$SHA256NEW" ]
                 then
@@ -284,7 +291,14 @@ installToonStoreApps() {
 	#toonstore is mandatory, if not yet installed, install it anyway
 	for a in toonstore `find /qmf/qml/apps -type l | sed 's#/qmf/qml/apps/##' | grep -v toonstore`
 	do
-		latestapp=`curl -NLks "https://api.github.com/repos/ToonSoftwareCollective/$a/releases/latest" | grep tag_name | cut -d\: -f2 | sed 's/.*"\(.*\)".*/\1/'`
+		if [ "$a" == "toonstore" ] && [ -n "$TOON_LOCAL_ASSETS_URL" ]
+		then
+			latestapp=`curl -NLks --connect-timeout 2 --max-time 6 "$TOON_LOCAL_ASSETS_URL/toonstore-version.txt" | tr -d '\r\n'`
+			TARBALL="$TOON_LOCAL_ASSETS_URL/toonstore.tar.gz"
+		else
+			latestapp=`curl -NLks --connect-timeout 2 --max-time 6 "https://api.github.com/repos/ToonSoftwareCollective/$a/releases/latest" | grep tag_name | cut -d\: -f2 | sed 's/.*"\(.*\)".*/\1/'`
+			TARBALL=""
+		fi
 		if [ -s /HCBv2/qml/apps/$a/version.txt ] 
 		then
 			currentapp=`cat /HCBv2/qml/apps/$a/version.txt`
@@ -295,10 +309,13 @@ installToonStoreApps() {
 		if [ -n "$latestapp" ] && [ ! "$latestapp" == "$currentapp" ]
 		then
 			echo -n "-- Updating custom app $a to release $latestapp ... "
-			TARBALL=`curl -NLks "https://api.github.com/repos/ToonSoftwareCollective/$a/releases/latest" | grep tarball | sed 's/.*: "\(.*\)".*/\1/'`	
+			if [ -z "$TARBALL" ]
+			then
+				TARBALL=`curl -NLks --connect-timeout 2 --max-time 6 "https://api.github.com/repos/ToonSoftwareCollective/$a/releases/latest" | grep tarball | sed 's/.*: "\(.*\)".*/\1/'`
+			fi
 			rm -rf /tmp/$a-install
 			mkdir -p /tmp/$a-install
-		        curl -NLks "$TARBALL" -o /tmp/$a-install/$a.tar.gz
+		        curl -NLks --connect-timeout 2 --max-time 15 "$TARBALL" -o /tmp/$a-install/$a.tar.gz
 		        cd /tmp/$a-install/
 		        if tar zxf $a.tar.gz
 			then
@@ -801,16 +818,23 @@ installTSCscript() {
 	sed -i 's/IgorYbema/ToonSoftwareCollective/' /etc/rc5.d/S99tsc.sh
 
 	#download or update TSC helper script
-	/usr/bin/curl --compressed -fNks  --retry 5 --connect-timeout 2 https://raw.githubusercontent.com/ToonSoftwareCollective/tscSettings/main/tsc -o /usr/bin/tsc.new
+	TSC_SCRIPT_URL="https://raw.githubusercontent.com/ToonSoftwareCollective/tscSettings/main/tsc"
+	TSC_MD5_URL="https://raw.githubusercontent.com/ToonSoftwareCollective/tscSettings/main/tsc.md5"
+	if [ -n "$TOON_LOCAL_ASSETS_URL" ]
+	then
+		TSC_SCRIPT_URL="$TOON_LOCAL_ASSETS_URL/tsc"
+		TSC_MD5_URL="$TOON_LOCAL_ASSETS_URL/tsc.md5"
+	fi
+	/usr/bin/curl --compressed -fNks --retry 3 --connect-timeout 2 "$TSC_SCRIPT_URL" -o /usr/bin/tsc.new
 	RESULT=$?
 
 	if [ ! $RESULT == 0 ]
 	then
-		echo "[ERROR] Could not download TSC script from github!" 
+		echo "[ERROR] Could not download TSC script!" 
 	else
 		#check for valid download
 		CURRENTTIME=`date +%s`
-		MD5TSCONLINE=`curl -Nks https://raw.githubusercontent.com/ToonSoftwareCollective/tscSettings/main/tsc.md5?$CURRENTTIME | cut -d\  -f1`
+		MD5TSCONLINE=`curl -Nks --connect-timeout 2 "${TSC_MD5_URL}?$CURRENTTIME" | cut -d\  -f1`
 		MD5TSCNOW=`/usr/bin/md5sum /usr/bin/tsc.new | cut -d\  -f1`
 		if [ "$MD5TSCNOW" == "$MD5TSCONLINE" ] && [ -n "$MD5TSCONLINE" ]
 		then
@@ -832,7 +856,11 @@ downloadResourceFile() {
 	installTSCscript
 
 	RESOURCEFILEURL="https://raw.githubusercontent.com/ToonSoftwareCollective/resourcefiles/main/resources-$ARCH-$RUNNINGVERSION.zip"
-	/usr/bin/curl  --compressed -fNks  --retry 5 --connect-timeout 2  $RESOURCEFILEURL -o /tmp/resources-$ARCH-$RUNNINGVERSION.zip
+	if [ -n "$TOON_LOCAL_ASSETS_URL" ]
+	then
+		RESOURCEFILEURL="$TOON_LOCAL_ASSETS_URL/resources-$ARCH-$RUNNINGVERSION.zip"
+	fi
+	/usr/bin/curl --compressed -fNks --retry 3 --connect-timeout 2 --max-time 20 "$RESOURCEFILEURL" -o /tmp/resources-$ARCH-$RUNNINGVERSION.zip
 	RESULT=$?
 
 	if [ ! $RESULT == 0 ]

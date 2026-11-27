@@ -17,11 +17,14 @@ Een Nederlandstalige Windows-GUI en **zelfvoorzienende** lokale DNS/HTTP-servert
   - **Service Center HTTP-server** op poort `31080` (emuleert JWT-tokens, `getInformationForActivationCode`, `RegisterQuby`, `CheckFirmwareUpdate` en `GetUpgrade`-injectie).
   - **Payload & Asset HTTP-server** (standaard poort `8081`, met **automatische selectie van een vrije poort** als `8081` bezet is):
     - Serveert het gekozen payload-script op `/payload.sh` met automatische **CRLF → Unix LF-normalisatie** (zodat BusyBox `sh` nooit struikelt over Windows-regeleindes) en vult automatisch het actieve laptop-IP + de gekozen payload-poort in (`__PAYLOAD_BASE_URL__`).
-    - Bundelt en host lokaal in [toon_root/assets/](toon_root/assets/):
+    - Bundelt en host lokaal in [toon_root/assets/](toon_root/assets/) (volledig zonder directe GitHub/internet-afhankelijkheid voor de Toon):
       - `dropbear_2015.71-r0_qb2.ipk` (SSH-server voor **Toon 1**)
       - `dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk` (SSH-server voor **Toon 2**)
-      - `update-rooted.sh` (`ToonSoftwareCollective`, draait met `-f` voor lokale/configuratiefixes)
-    - Daardoor krijgt je Toon direct SSH-toegang (`root` / wachtwoord `toon`) vanaf je eigen laptop, ook zonder dat je een apart Linux/Pi-accesspoint hoeft op te zetten. *(Optionele ToonStore/mod-downloads vanuit `update-rooted.sh -f` gebruiken internet als dat op het test-Wi-Fi aanwezig is.)*
+      - `update-rooted.sh` (`ToonSoftwareCollective`, gebruikt `TOON_LOCAL_ASSETS_URL` voor lokale levering)
+      - `tsc` + `tsc.md5` (`ToonSoftwareCollective/tscSettings`)
+      - `toonstore.tar.gz` + `toonstore-version.txt` (`ToonSoftwareCollective/toonstore`)
+      - `cacert.pem` + `cacert.pem.sha256` (`curl.se` CA-certificaten)
+    - Firmware-specifieke `resources-<arch>-<versie>.zip` bestanden worden door de laptop op aanvraag transparant gecachet in `%USERPROFILE%\.toon_root_cache` en lokaal aan de Toon geserveerd (zodat zelfs een Toon op een geïsoleerd VLAN zonder direct internet alle bestanden via jouw laptop krijgt).
 - **Live voortgang, `/rsrc/log`-polling & SSH-hand-off:**
   - In **Tab 3 (`3. Payload & Uitvoering`)** staan kant-en-klare presets (**Root-payload Toon 1 & 2 (zelfvoorzienend)**, **Test-payload (schermmelding + GUI herstart)**, **Diagnose-payload** en **Laad Payload-bestand...**), plus een duidelijke badge welke payload actief is.
   - Presets of bewerkingen in de editor worden ook direct live doorgevoerd als de lokale server al draait.
@@ -157,9 +160,12 @@ toon-root/
 ├── toon_root/
 │   ├── __init__.py             # Publieke package-exports
 │   ├── assets/                 # Lokaal gebundelde Toon 1 & 2 packages/scripts
+│   │   ├── cacert.pem                                   # Mozilla CA-bundel (+ .sha256)
 │   │   ├── dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk  # SSH voor Toon 2 (nxt)
 │   │   ├── dropbear_2015.71-r0_qb2.ipk                  # SSH voor Toon 1 (qb2)
-│   │   └── update-rooted.sh                             # TSC post-root fixes (-f)
+│   │   ├── toonstore.tar.gz                             # ToonStore release (+ toonstore-version.txt)
+│   │   ├── tsc                                          # TSC helper script (+ tsc.md5)
+│   │   └── update-rooted.sh                             # TSC post-root fixes (-f, lokaal of online)
 │   ├── dns_server.py           # Pure-Python RFC 1035 UDP DNS-server
 │   ├── gui.py                  # Tkinter GUI (4 tabbladen, high-contrast clam-thema)
 │   ├── http_servers.py         # Service Center (31080) & Payload/Asset HTTP-server

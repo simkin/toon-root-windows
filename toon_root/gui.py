@@ -98,6 +98,9 @@ SELF_CONTAINED_ROOT_PAYLOAD = (
     + PAYLOAD_BASE_URL_TOKEN
     + "/assets/update-rooted.sh -o /root/update-rooted.sh >> /qmf/www/rsrc/log 2>&1\n"
     "chmod +x /root/update-rooted.sh 2>/dev/null\n"
+    "export TOON_LOCAL_ASSETS_URL=\""
+    + PAYLOAD_BASE_URL_TOKEN
+    + "/assets\"\n"
     "sh /root/update-rooted.sh -f >> /qmf/www/rsrc/log 2>&1\n"
     "echo \"Your Toon is rooted, username: root ; password: toon\" >> /qmf/www/rsrc/log\n"
     "echo \"### Reached End Of Job ###\" >> /qmf/www/rsrc/log\n"
@@ -2345,7 +2348,7 @@ class ToonRootGUI:
 
         ttk.Label(
             wrap,
-            text="Gebundelde assets in toon_root/assets/: dropbear (qb2 & cortexa9hf-vfp-neon) en update-rooted.sh van ToonSoftwareCollective.",
+            text="Lokaal gebundeld in toon_root/assets/: dropbear (qb2 & cortexa9hf-vfp-neon), update-rooted.sh, tsc, toonstore en cacert.pem.",
             wraplength=630,
             foreground="#475569",
         ).pack(anchor="w", pady=(10, 8))
