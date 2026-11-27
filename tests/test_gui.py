@@ -170,19 +170,34 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     checks_txt = gui.checks_text.get("1.0", "end-1c")
                     self.assertNotIn("valt NIET binnen test-VLAN", checks_txt)
                     self.assertIn("Nog geen test-VLAN actief", checks_txt)
+                    # Standaard opstart-payload is Test-payload en de highlight moet daarbij aansluiten
+                    self.assertIn("TEST-PAYLOAD", gui.payload_mode_var.get())
+                    self.assertEqual(str(gui.btn_test_payload.cget("style")), "Primary.TButton")
+                    self.assertEqual(str(gui.btn_root_payload.cget("style")), "TButton")
+                    self.assertEqual(str(gui.btn_diag_payload.cget("style")), "TButton")
+
                     # Root-payload preset en Credits zijn aanwezig voor Toon 1 & Toon 2
                     gui._set_root_payload()
                     root_txt = gui.payload_editor.get("1.0", "end-1c")
                     self.assertIn(f"{PAYLOAD_BASE_URL_TOKEN}/assets/toon_apply_root.sh", root_txt)
                     self.assertIn("ROOT-PAYLOAD", gui.payload_mode_var.get())
+                    self.assertEqual(str(gui.btn_root_payload.cget("style")), "Primary.TButton")
+                    self.assertEqual(str(gui.btn_test_payload.cget("style")), "TButton")
                     self.assertIn("https://github.com/timkoers/Root-A-Toon", dict(CREDITS_REPOS).values())
                     self.assertIn(
                         "https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick",
                         dict(CREDITS_REPOS).values(),
                     )
+                    gui._set_diag_payload()
+                    self.assertIn("DIAGNOSE-PAYLOAD", gui.payload_mode_var.get())
+                    self.assertEqual(str(gui.btn_diag_payload.cget("style")), "Primary.TButton")
+                    self.assertEqual(str(gui.btn_root_payload.cget("style")), "TButton")
+
                     gui._set_test_payload()
                     self.assertIn("killall -9 qt-gui", gui.payload_editor.get("1.0", "end-1c"))
                     self.assertIn("TEST-PAYLOAD", gui.payload_mode_var.get())
+                    self.assertEqual(str(gui.btn_test_payload.cget("style")), "Primary.TButton")
+                    self.assertEqual(str(gui.btn_diag_payload.cget("style")), "TButton")
 
                     # Live payload sync updates draaiende ToonRootRuntime direct
                     fake_rt = ToonRootRuntime(

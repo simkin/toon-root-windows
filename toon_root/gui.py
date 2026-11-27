@@ -1127,25 +1127,34 @@ class ToonRootGUI:
 
         p_btns = ttk.Frame(payload_box, style="Card.TFrame")
         p_btns.pack(fill="x", pady=(0, 6))
-        ttk.Button(
+        self.btn_root_payload = ttk.Button(
             p_btns,
             text="Root-payload (Toon 1 & 2, zelfvoorzienend)",
             command=self._set_root_payload,
-            style="Primary.TButton",
-        ).pack(side="left")
-        ttk.Button(
+            style="TButton",
+        )
+        self.btn_root_payload.pack(side="left")
+        self.btn_test_payload = ttk.Button(
             p_btns,
             text="Test-payload (scherm + herstart GUI)",
             command=self._set_test_payload,
-        ).pack(side="left", padx=6)
-        ttk.Button(
+            style="Primary.TButton",
+        )
+        self.btn_test_payload.pack(side="left", padx=6)
+        self.btn_diag_payload = ttk.Button(
             p_btns,
             text="Diagnose-payload (ps/id check)",
             command=self._set_diag_payload,
-        ).pack(side="left")
-        ttk.Button(p_btns, text="Laad Payload-bestand...", command=self._load_payload_file).pack(
-            side="left", padx=(6, 0)
+            style="TButton",
         )
+        self.btn_diag_payload.pack(side="left")
+        self.btn_load_payload = ttk.Button(
+            p_btns,
+            text="Laad Payload-bestand...",
+            command=self._load_payload_file,
+            style="TButton",
+        )
+        self.btn_load_payload.pack(side="left", padx=(6, 0))
 
         self.payload_mode_var = tk.StringVar(
             value="Actieve payload: TEST-PAYLOAD (veilig — toont melding + herstart GUI)"
@@ -1186,6 +1195,7 @@ class ToonRootGUI:
         )
         self.payload_editor.pack(fill="both", expand=True)
         self.payload_editor.insert("1.0", DEFAULT_TEST_PAYLOAD)
+        self._sync_runtime_payload_live(announce=False)
         self.payload_editor.bind("<KeyRelease>", lambda _e: self._sync_runtime_payload_live(announce=False))
 
     def _build_tab_logs(self) -> None:
@@ -2141,21 +2151,33 @@ class ToonRootGUI:
         raw = self.payload_editor.get("1.0", "end-1c")
         norm = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
         if norm == SELF_CONTAINED_ROOT_PAYLOAD.strip():
+            active_preset = "root"
             self.payload_mode_var.set(
                 "Actieve payload: ROOT-PAYLOAD (Toon 1 & 2 zelfvoorzienend — installeert dropbear SSH & herschreven root-fixes)"
             )
             self.payload_mode_label.configure(bg="#fef2f2", fg="#991b1b", highlightbackground="#fecaca")
         elif norm == DEFAULT_TEST_PAYLOAD.strip():
+            active_preset = "test"
             self.payload_mode_var.set(
                 "Actieve payload: TEST-PAYLOAD (veilig — toont melding + herstart GUI)"
             )
             self.payload_mode_label.configure(bg="#eff6ff", fg="#1e40af", highlightbackground="#bfdbfe")
         elif norm == SSH_CHECK_PAYLOAD.strip():
+            active_preset = "diag"
             self.payload_mode_var.set("Actieve payload: DIAGNOSE-PAYLOAD (alleen ps/id naar /tmp/toon_root_check.txt)")
             self.payload_mode_label.configure(bg="#f8fafc", fg="#334155", highlightbackground="#cbd5e1")
         else:
+            active_preset = "custom"
             self.payload_mode_var.set(f"Actieve payload: AANGEPAST SCRIPT ({len(norm)} tekens)")
             self.payload_mode_label.configure(bg="#fefce8", fg="#854d0e", highlightbackground="#fde047")
+
+        preset_buttons = {
+            "root": self.btn_root_payload,
+            "test": self.btn_test_payload,
+            "diag": self.btn_diag_payload,
+        }
+        for key, btn in preset_buttons.items():
+            btn.configure(style="Primary.TButton" if key == active_preset else "TButton")
 
         if self.toon_runtime is not None and norm:
             self.toon_runtime.update_payload_cmd(raw.strip())
