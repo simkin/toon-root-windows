@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import re
+import tarfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
@@ -40,6 +44,171 @@ BUNDLED_ASSETS: dict[str, str] = {
     "cacert.pem": "application/x-pem-file",
 }
 
+EXTRA_APP_REPOS: dict[str, tuple[str, str]] = {
+    "freetoon": ("ToonSoftwareCollective", "freetoon"),
+    "retoon": ("ToonSoftwareCollective", "ReToon"),
+}
+
+BUNDLED_EXTRA_APP_META: dict[str, tuple[str, str]] = {
+    "freetoon": ("1.0.9", "2026-11-24"),
+    "retoon": ("1.0.18", "2026-11-17"),
+}
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest.with_name(f"{dest.name}.tmp")
+    tmp_path.write_bytes(data)
+    tmp_path.replace(dest)
+
+
+def get_bundled_extra_app_info(app_name: str) -> dict[str, str]:
+    """Geef versie en datum van de lokaal gebundelde FreeToon/ReToon-app terug."""
+    default_ver, default_date = BUNDLED_EXTRA_APP_META.get(app_name, ("onbekend", "onbekend"))
+    ver_file = ASSETS_DIR / f"{app_name}-version.txt"
+    ver = default_ver
+    if ver_file.is_file():
+        try:
+            txt = ver_file.read_text(encoding="utf-8", errors="replace").strip()
+            if txt:
+                ver = txt
+        except OSError:
+            pass
+    return {"app": app_name, "version": ver, "date": default_date, "source": "bundled"}
+
+
+def _read_cached_extra_app_meta(app_name: str) -> dict[str, str] | None:
+    meta_file = CACHE_DIR / f"{app_name}-latest.json"
+    tar_file = CACHE_DIR / f"{app_name}-latest.tar.gz"
+    if not (meta_file.is_file() and tar_file.is_file()):
+        return None
+    try:
+        if tar_file.stat().st_size <= 0:
+            return None
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    version = str(data.get("version") or "").strip()
+    date_str = str(data.get("date") or "onbekend").strip()
+    if not version:
+        return None
+    return {
+        "app": app_name,
+        "version": version,
+        "date": date_str,
+        "source": str(data.get("source") or "cache"),
+    }
+
+
+def get_extra_app_info(app_name: str, prefer_latest: bool = True) -> dict[str, str]:
+    """Geef de actieve versie/datum/bron voor FreeToon of ReToon terug zonder netwerkcall."""
+    if prefer_latest:
+        cached = _read_cached_extra_app_meta(app_name)
+        if cached is not None:
+            return cached
+    return get_bundled_extra_app_info(app_name)
+
+
+def _repack_app_tarball(raw_targz: bytes, *, strip_img: bool) -> bytes:
+    """Herpak een GitHub tarball met 0755 op .sh/.dirs en eventueel zonder docs-img/."""
+    out_buf = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(raw_targz), mode="r:gz") as src:
+        with tarfile.open(fileobj=out_buf, mode="w:gz") as dst:
+            for member in src.getmembers():
+                parts = member.name.split("/", 1)
+                rel = parts[1] if len(parts) > 1 else ""
+                if strip_img and (rel == "img" or rel.startswith("img/")):
+                    continue
+                if member.isfile():
+                    extracted = src.extractfile(member)
+                    payload = extracted.read() if extracted is not None else b""
+                    info = tarfile.TarInfo(member.name)
+                    info.type = member.type
+                    info.mode = 0o755 if member.name.endswith(".sh") else 0o644
+                    info.size = len(payload)
+                    dst.addfile(info, io.BytesIO(payload))
+                elif member.isdir():
+                    info = tarfile.TarInfo(member.name)
+                    info.type = tarfile.DIRTYPE
+                    info.mode = 0o755
+                    dst.addfile(info)
+    return out_buf.getvalue()
+
+
+def fetch_latest_extra_app(app_name: str, timeout: float = 15.0) -> tuple[bool, dict[str, str], str]:
+    """Haal de nieuwste release (incl. pre-release zoals ReToon) op van GitHub en cache deze."""
+    if app_name not in EXTRA_APP_REPOS:
+        raise ValueError(f"Onbekende extra app: {app_name}")
+    owner, repo = EXTRA_APP_REPOS[app_name]
+    headers = {
+        "User-Agent": "toon-root-windows",
+        "Accept": "application/vnd.github+json",
+    }
+    try:
+        rel_resp = requests.get(
+            f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=5",
+            headers=headers,
+            timeout=timeout,
+        )
+        rel_resp.raise_for_status()
+        releases = rel_resp.json()
+        if not isinstance(releases, list):
+            raise ValueError("Onverwachte GitHub releases response")
+        chosen = next((r for r in releases if isinstance(r, dict) and not r.get("draft")), None)
+        if chosen is None:
+            raise ValueError("Geen release gevonden")
+
+        tag = str(chosen.get("tag_name") or "").strip()
+        if not tag:
+            raise ValueError("Release mist tag_name")
+        pub_raw = str(chosen.get("published_at") or chosen.get("created_at") or "").strip()
+        pub_date = pub_raw[:10] if len(pub_raw) >= 10 else "onbekend"
+        tar_url = str(chosen.get("tarball_url") or f"https://api.github.com/repos/{owner}/{repo}/tarball/{tag}")
+
+        existing = _read_cached_extra_app_meta(app_name)
+        if existing and existing.get("version") == tag and existing.get("date") == pub_date:
+            meta = {
+                "app": app_name,
+                "version": tag,
+                "date": pub_date,
+                "source": "online",
+            }
+            _atomic_write_bytes(
+                CACHE_DIR / f"{app_name}-latest.json",
+                json.dumps(
+                    {**meta, "fetched_at": int(time.time())},
+                    indent=2,
+                ).encode("utf-8"),
+            )
+            return True, meta, f"{app_name} v{tag} ({pub_date}) is actueel"
+
+        tar_resp = requests.get(tar_url, headers=headers, timeout=max(timeout, 25.0))
+        tar_resp.raise_for_status()
+        repacked = _repack_app_tarball(tar_resp.content, strip_img=(app_name == "retoon"))
+        if not repacked:
+            raise ValueError("Leeg app-archief ontvangen")
+
+        meta = {
+            "app": app_name,
+            "version": tag,
+            "date": pub_date,
+            "source": "online",
+        }
+        _atomic_write_bytes(CACHE_DIR / f"{app_name}-latest.tar.gz", repacked)
+        _atomic_write_bytes(
+            CACHE_DIR / f"{app_name}-latest.json",
+            json.dumps(
+                {**meta, "fetched_at": int(time.time())},
+                indent=2,
+            ).encode("utf-8"),
+        )
+        return True, meta, f"{app_name} v{tag} ({pub_date}) opgehaald van GitHub"
+    except Exception as exc:
+        fallback = get_extra_app_info(app_name, prefer_latest=True)
+        return False, fallback, f"Nieuwste {app_name} ophalen mislukt ({exc}); gebruikt {fallback['version']} ({fallback['source']})"
+
 
 class _ReusableDaemonHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
@@ -60,6 +229,7 @@ class ToonRootRuntime:
         listen_ip: str = "0.0.0.0",
         service_center_port: int = 31080,
         payload_listen_ip: str | None = None,
+        prefer_latest_extra_apps: bool = True,
     ):
         self.laptop_ip = laptop_ip
         self.payload_port = int(payload_port)
@@ -67,6 +237,7 @@ class ToonRootRuntime:
         self.listen_ip = listen_ip
         self.payload_listen_ip = payload_listen_ip or listen_ip
         self.service_center_port = int(service_center_port)
+        self.prefer_latest_extra_apps = bool(prefer_latest_extra_apps)
         self.log = log_fn
         self.set_status = status_fn
         self.on_event = on_event_fn
@@ -75,10 +246,16 @@ class ToonRootRuntime:
         self._commonname = ""
         self._payload_delivered = False
         self._upgrade_sent = False
+        self._fetched_extra_apps: set[str] = set()
         self._sc_server: ThreadingHTTPServer | None = None
         self._pl_server: ThreadingHTTPServer | None = None
         self._sc_thread: threading.Thread | None = None
         self._pl_thread: threading.Thread | None = None
+
+    def set_prefer_latest_extra_apps(self, prefer: bool) -> None:
+        """Schakel tussen nieuwste GitHub-release (met fallback) of direct gebundeld."""
+        with self._lock:
+            self.prefer_latest_extra_apps = bool(prefer)
 
     @property
     def is_running(self) -> bool:
@@ -246,6 +423,60 @@ class ToonRootRuntime:
             pass
         return None
 
+    def _resolve_extra_app_asset(self, asset_name: str) -> tuple[str, bytes] | None:
+        """Lever FreeToon/ReToon tarball & version.txt vanaf nieuwste cache/online of gebundeld."""
+        app_name: str | None = None
+        is_version_txt = False
+        for candidate in EXTRA_APP_REPOS:
+            if asset_name == f"{candidate}-version.txt":
+                app_name = candidate
+                is_version_txt = True
+                break
+            if asset_name == f"{candidate}.tar.gz":
+                app_name = candidate
+                break
+        if app_name is None:
+            return None
+
+        with self._lock:
+            prefer_latest = self.prefer_latest_extra_apps
+            already_checked = app_name in self._fetched_extra_apps
+            if prefer_latest and not already_checked:
+                self._fetched_extra_apps.add(app_name)
+
+        if prefer_latest:
+            if not already_checked:
+                ok, meta, msg = fetch_latest_extra_app(app_name)
+                self.log(msg if ok else f"[Fallback] {msg}")
+            cached_meta = _read_cached_extra_app_meta(app_name)
+            cached_tar = CACHE_DIR / f"{app_name}-latest.tar.gz"
+            if cached_meta is not None and cached_tar.is_file():
+                if is_version_txt:
+                    return "text/plain; charset=utf-8", (cached_meta["version"] + "\n").encode("utf-8")
+                try:
+                    data = cached_tar.read_bytes()
+                    self.log(
+                        f"Levert {app_name} v{cached_meta['version']} ({cached_meta['date']}, {cached_meta['source']})"
+                    )
+                    return "application/gzip", data
+                except OSError:
+                    pass
+
+        bundled_meta = get_bundled_extra_app_info(app_name)
+        bundled_path = ASSETS_DIR / asset_name
+        if bundled_path.is_file():
+            try:
+                data = bundled_path.read_bytes()
+                if not is_version_txt:
+                    self.log(
+                        f"Levert {app_name} v{bundled_meta['version']} ({bundled_meta['date']}, gebundeld)"
+                    )
+                ctype = "text/plain; charset=utf-8" if is_version_txt else "application/gzip"
+                return ctype, data
+            except OSError:
+                pass
+        return None
+
     def build_payload_response(self, path: str) -> tuple[int, str, bytes, str | None]:
         """Bouw HTTP-response voor /payload.sh of lokaal gebundelde /assets/* bestanden."""
         clean_path = (path or "/").split("?", 1)[0]
@@ -256,6 +487,11 @@ class ToonRootRuntime:
                 if zip_bytes is None:
                     return 404, "text/plain; charset=utf-8", b"Resource ZIP Not Found", asset_name
                 return 200, "application/zip", zip_bytes, asset_name
+
+            extra_res = self._resolve_extra_app_asset(asset_name)
+            if extra_res is not None:
+                ctype, data = extra_res
+                return 200, ctype, data, asset_name
 
             ctype = BUNDLED_ASSETS.get(asset_name)
             asset_path = ASSETS_DIR / asset_name

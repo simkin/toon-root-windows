@@ -19,7 +19,12 @@ import webbrowser
 import requests
 
 from toon_root.dns_server import LocalDNSServer, parse_dns_query
-from toon_root.http_servers import PAYLOAD_BASE_URL_TOKEN, ToonRootRuntime
+from toon_root.http_servers import (
+    PAYLOAD_BASE_URL_TOKEN,
+    ToonRootRuntime,
+    fetch_latest_extra_app,
+    get_extra_app_info,
+)
 from toon_root.network_utils import (
     check_windows_firewall_rules,
     find_free_port,
@@ -219,6 +224,8 @@ class ToonRootGUI:
         self._unifi_busy = False
         self._unifi_verified = False
         self._selftest_busy = False
+        self._extra_fetch_busy = False
+        self._extra_apps_checked_online = False
         self._loading_settings = False
         self._last_local_url = "https://192.168.1.1"
         self._saved_new_psk = "ToonRoot2026!"
@@ -1201,8 +1208,10 @@ class ToonRootGUI:
         self.payload_mode_label.pack(fill="x", pady=(0, 4))
 
         self.extra_ui_var = tk.StringVar(value="none")
+        self.prefer_latest_extra_var = tk.BooleanVar(value=True)
         self.extra_ui_auto_switch_var = tk.BooleanVar(value=False)
         self.extra_ui_hint_var = tk.StringVar(value=EXTRA_UI_INFO["none"])
+        self.extra_app_versions_var = tk.StringVar(value="")
 
         extra_box = tk.Frame(
             payload_box,
@@ -1240,6 +1249,36 @@ class ToonRootGUI:
                 selectcolor="#ffffff",
                 font=("Segoe UI", 9),
             ).pack(side="left", padx=(0, 10))
+        self.btn_refresh_extra_apps = ttk.Button(
+            extra_row,
+            text="Ververs versies",
+            command=lambda: self._refresh_extra_app_versions_async(force=True),
+        )
+        self.btn_refresh_extra_apps.pack(side="right")
+
+        source_row = tk.Frame(extra_box, bg="#f8fafc")
+        source_row.pack(fill="x", pady=(1, 0))
+        self.chk_prefer_latest_extra = tk.Checkbutton(
+            source_row,
+            text="Eerst nieuwste versie ophalen van GitHub (offline fallback: gebundeld)",
+            variable=self.prefer_latest_extra_var,
+            command=self._on_prefer_latest_changed,
+            bg="#f8fafc",
+            activebackground="#f8fafc",
+            fg="#0f172a",
+            selectcolor="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.chk_prefer_latest_extra.pack(side="left")
+        self.extra_app_versions_label = tk.Label(
+            source_row,
+            textvariable=self.extra_app_versions_var,
+            bg="#f8fafc",
+            fg="#1e40af",
+            font=("Segoe UI", 8),
+            anchor="e",
+        )
+        self.extra_app_versions_label.pack(side="right", fill="x", expand=True)
 
         self.chk_extra_ui_auto = tk.Checkbutton(
             extra_box,
@@ -1266,6 +1305,7 @@ class ToonRootGUI:
             anchor="w",
         )
         self.extra_ui_hint_label.pack(fill="x")
+        self._update_extra_app_versions_label()
 
         self.payload_editor = scrolledtext.ScrolledText(
             payload_box,
@@ -2231,6 +2271,68 @@ class ToonRootGUI:
             if user_initiated:
                 self.set_status(f"Controle ({checked_at}): alle preflight checks zijn groen!")
 
+    def _update_extra_app_versions_label(self) -> None:
+        prefer = bool(self.prefer_latest_extra_var.get())
+        src_labels = {
+            "online": "GitHub nieuwste",
+            "cache": "nieuwste cache",
+            "bundled": "gebundeld",
+        }
+        parts = []
+        for app_key, app_label in (("freetoon", "FreeToon"), ("retoon", "ReToon")):
+            info = get_extra_app_info(app_key, prefer_latest=prefer)
+            src = src_labels.get(info.get("source", "bundled"), info.get("source", ""))
+            parts.append(f"{app_label}: v{info['version']} ({info['date']}, {src})")
+        self.extra_app_versions_var.set("  |  ".join(parts))
+
+    def _refresh_extra_app_versions_async(self, *, force: bool = False) -> None:
+        if self._extra_fetch_busy:
+            return
+        if not force and self._extra_apps_checked_online:
+            return
+        self._extra_fetch_busy = True
+        self.btn_refresh_extra_apps.configure(state="disabled", text="Ophalen...")
+
+        def _work() -> list[tuple[bool, dict[str, str], str]]:
+            return [fetch_latest_extra_app("freetoon"), fetch_latest_extra_app("retoon")]
+
+        def _done(results: list[tuple[bool, dict[str, str], str]]) -> None:
+            self._extra_fetch_busy = False
+            self._extra_apps_checked_online = True
+            if self._is_closing:
+                return
+            try:
+                if self.root.winfo_exists():
+                    self.btn_refresh_extra_apps.configure(state="normal", text="Ververs versies")
+            except tk.TclError:
+                return
+            self._update_extra_app_versions_label()
+            for ok, _meta, msg in results:
+                self._append_log(msg if ok else f"[Info] {msg}")
+
+        def _runner() -> None:
+            res = _work()
+            self._safe_ui(lambda: _done(res))
+
+        threading.Thread(
+            target=_runner,
+            name="ExtraAppsRefresh",
+            daemon=True,
+        ).start()
+
+    def _on_prefer_latest_changed(self) -> None:
+        prefer = bool(self.prefer_latest_extra_var.get())
+        if self.toon_runtime is not None:
+            self.toon_runtime.set_prefer_latest_extra_apps(prefer)
+        self._update_extra_app_versions_label()
+        self._append_log(
+            "FreeToon/ReToon bron ingesteld op: eerst nieuwste versie van GitHub (fallback: gebundeld)."
+            if prefer
+            else "FreeToon/ReToon bron ingesteld op: alleen lokaal gebundelde versies."
+        )
+        if prefer and not self._extra_apps_checked_online:
+            self._refresh_extra_app_versions_async(force=False)
+
     def _refresh_extra_ui_controls(self) -> None:
         ui = self.extra_ui_var.get()
         if ui not in EXTRA_UI_INFO:
@@ -2247,6 +2349,7 @@ class ToonRootGUI:
         else:
             self.chk_extra_ui_auto.configure(state="normal")
             self.extra_ui_hint_label.configure(fg="#92400e")
+        self._update_extra_app_versions_label()
 
     def _on_extra_ui_user_changed(self) -> None:
         self._refresh_extra_ui_controls()
@@ -2260,6 +2363,8 @@ class ToonRootGUI:
         # Wanneer iemand FreeToon/ReToon kiest (of al op Root-payload zit), werk het Root-script direct bij
         if ui != "none" or is_root_now:
             self._set_root_payload()
+        if ui in ("freetoon", "retoon") and self.prefer_latest_extra_var.get() and not self._extra_apps_checked_online:
+            self._refresh_extra_app_versions_async(force=False)
 
     def _sync_runtime_payload_live(self, *, announce: bool = True) -> None:
         raw = self.payload_editor.get("1.0", "end-1c")
@@ -3340,6 +3445,7 @@ class ToonRootGUI:
             on_event_fn=self._on_runtime_event,
             listen_ip=sc_bind_ip,
             payload_listen_ip=pl_bind_ip,
+            prefer_latest_extra_apps=bool(self.prefer_latest_extra_var.get()),
         )
 
         try:
@@ -3462,6 +3568,8 @@ class ToonRootGUI:
                 self.router_mode_var.set(data["router_mode"])
             if data.get("extra_ui") in ("none", "freetoon", "retoon"):
                 self.extra_ui_var.set(data["extra_ui"])
+            if isinstance(data.get("prefer_latest_extra_apps"), bool):
+                self.prefer_latest_extra_var.set(data["prefer_latest_extra_apps"])
             if isinstance(data.get("extra_ui_auto_switch"), bool):
                 self.extra_ui_auto_switch_var.set(data["extra_ui_auto_switch"])
             self._refresh_extra_ui_controls()
@@ -3643,6 +3751,7 @@ class ToonRootGUI:
             "auto_save_key": bool(self.auto_save_key_var.get()),
             "router_mode": self.router_mode_var.get(),
             "extra_ui": self.extra_ui_var.get(),
+            "prefer_latest_extra_apps": bool(self.prefer_latest_extra_var.get()),
             "extra_ui_auto_switch": bool(self.extra_ui_auto_switch_var.get()),
         }
         try:

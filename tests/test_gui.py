@@ -199,7 +199,17 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertEqual(str(gui.btn_test_payload.cget("style")), "Primary.TButton")
                     self.assertEqual(str(gui.btn_diag_payload.cget("style")), "TButton")
 
-                    # FreeToon & ReToon opties bij Root-payload inclusief Home Assistant toelichting
+                    # FreeToon & ReToon opties bij Root-payload inclusief Home Assistant toelichting + versie/datum
+                    self.assertTrue(gui.prefer_latest_extra_var.get())
+                    self.assertIn("FreeToon: v1.0.9 (2026-11-24", gui.extra_app_versions_var.get())
+                    self.assertIn("ReToon: v1.0.18 (2026-11-17", gui.extra_app_versions_var.get())
+                    gui.prefer_latest_extra_var.set(False)
+                    gui._on_prefer_latest_changed()
+                    self.assertIn("gebundeld", gui.extra_app_versions_var.get())
+                    gui.prefer_latest_extra_var.set(True)
+                    gui._extra_apps_checked_online = True
+                    gui._on_prefer_latest_changed()
+
                     self.assertEqual(str(gui.chk_extra_ui_auto.cget("state")), "disabled")
                     gui.extra_ui_var.set("retoon")
                     gui._on_extra_ui_user_changed()

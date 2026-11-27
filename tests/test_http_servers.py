@@ -1,16 +1,22 @@
 import hashlib
+import io
 import json
 import socket
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import requests
 
 from toon_root.http_servers import (
     BUNDLED_ASSETS,
     MAX_REQUEST_BODY_BYTES,
     PAYLOAD_BASE_URL_TOKEN,
     ToonRootRuntime,
+    fetch_latest_extra_app,
+    get_extra_app_info,
 )
 
 
@@ -29,6 +35,7 @@ class HttpServersTests(unittest.TestCase):
             on_event_fn=lambda ev, det: events.append((ev, det)),
             listen_ip="127.0.0.1",
             service_center_port=0,
+            prefer_latest_extra_apps=False,
         )
 
         # 1. SelfTest does not mutate Toon progress state or events
@@ -125,6 +132,89 @@ class HttpServersTests(unittest.TestCase):
 
         bad_code, _, _ = runtime.dispatch_payload("/assets/../gui.py", "192.168.99.77")
         self.assertEqual(bad_code, 404)
+
+    def test_extra_app_latest_fetch_strip_img_and_offline_fallback(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for rel, mode, data in (
+                ("ToonSoftwareCollective-ReToon-abc/retoon.sh", 0o644, b"#!/bin/sh\necho ok\n"),
+                ("ToonSoftwareCollective-ReToon-abc/version.txt", 0o644, b"1.0.99\n"),
+                ("ToonSoftwareCollective-ReToon-abc/img/huge.png", 0o644, b"\x89PNGDUMMY"),
+            ):
+                ti = tarfile.TarInfo(rel)
+                ti.mode = mode
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+        raw_tar = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch(
+            "toon_root.http_servers.CACHE_DIR", Path(tmpdir)
+        ):
+            def fake_get(url, headers=None, timeout=15.0):
+                resp = MagicMock()
+                resp.raise_for_status = lambda: None
+                if "releases" in url:
+                    resp.json.return_value = [
+                        {
+                            "tag_name": "1.0.99",
+                            "prerelease": True,
+                            "draft": False,
+                            "published_at": "2026-12-01T10:00:00Z",
+                            "tarball_url": "https://example.invalid/retoon-1.0.99.tar.gz",
+                        }
+                    ]
+                else:
+                    resp.content = raw_tar
+                return resp
+
+            runtime = ToonRootRuntime(
+                laptop_ip="192.168.99.10",
+                payload_port=8081,
+                payload_cmd="echo hi",
+                log_fn=lambda _: None,
+                status_fn=lambda _: None,
+                listen_ip="127.0.0.1",
+                service_center_port=0,
+                prefer_latest_extra_apps=True,
+            )
+
+            with patch("toon_root.http_servers.requests.get", side_effect=fake_get):
+                vcode, _, vdata = runtime.dispatch_payload("/assets/retoon-version.txt", "192.168.99.77")
+                tcode, _, tdata = runtime.dispatch_payload("/assets/retoon.tar.gz", "192.168.99.77")
+
+            self.assertEqual(vcode, 200)
+            self.assertEqual(vdata.decode("utf-8").strip(), "1.0.99")
+            self.assertEqual(tcode, 200)
+            with tarfile.open(fileobj=io.BytesIO(tdata), mode="r:gz") as out_tf:
+                names = out_tf.getnames()
+                self.assertIn("ToonSoftwareCollective-ReToon-abc/retoon.sh", names)
+                self.assertFalse(any("/img/" in n for n in names))
+                sh_info = out_tf.getmember("ToonSoftwareCollective-ReToon-abc/retoon.sh")
+                self.assertEqual(sh_info.mode & 0o777, 0o755)
+
+            info = get_extra_app_info("retoon", prefer_latest=True)
+            self.assertEqual(info["version"], "1.0.99")
+            self.assertEqual(info["date"], "2026-12-01")
+
+            # Fallback naar gebundeld wanneer offline & zonder cache
+            with tempfile.TemporaryDirectory() as empty_cache, patch(
+                "toon_root.http_servers.CACHE_DIR", Path(empty_cache)
+            ), patch("toon_root.http_servers.requests.get", side_effect=requests.ConnectionError("offline")):
+                ok, fb_meta, _ = fetch_latest_extra_app("retoon")
+                self.assertFalse(ok)
+                self.assertEqual(fb_meta["source"], "bundled")
+                self.assertEqual(fb_meta["version"], "1.0.18")
+                fb_rt = ToonRootRuntime(
+                    laptop_ip="192.168.99.10",
+                    payload_port=8081,
+                    payload_cmd="echo hi",
+                    log_fn=lambda _: None,
+                    status_fn=lambda _: None,
+                    prefer_latest_extra_apps=True,
+                )
+                fcode, _, fdata = fb_rt.dispatch_payload("/assets/retoon-version.txt", "192.168.99.77")
+                self.assertEqual(fcode, 200)
+                self.assertEqual(fdata.decode("utf-8").strip(), "1.0.18")
 
     def test_validate_content_length(self):
         self.assertEqual(ToonRootRuntime.validate_content_length(None)[:2], (True, 0))
