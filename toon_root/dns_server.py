@@ -6,6 +6,7 @@ import ipaddress
 import socket
 import struct
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable
 
@@ -20,6 +21,12 @@ RCODE_NXDOMAIN = 3
 
 BLOCKED_DOMAINS = frozenset({"iot.eu-west-1.amazonaws.com", "iot.amazonaws.com"})
 INTERCEPT_DOMAIN = "feed.hae.int"
+
+
+def is_blocked_domain(qname: str) -> bool:
+    """Controleer of een domeinnaam exact of als subdomein onder BLOCKED_DOMAINS valt."""
+    host = (qname or "").rstrip(".").lower()
+    return any(host == dom or host.endswith(f".{dom}") for dom in BLOCKED_DOMAINS)
 
 
 @dataclass(frozen=True)
@@ -155,6 +162,7 @@ class LocalDNSServer:
         self._stop_event = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
+        self._forward_pool: ThreadPoolExecutor | None = None
         self._bound_port: int | None = None
         self._seen_clients: set[str] = set()
         self._stats = {"total": 0, "feed": 0, "blocked": 0, "forwarded": 0, "errors": 0}
@@ -189,6 +197,7 @@ class LocalDNSServer:
                 raise
 
             self._sock = sock
+            self._forward_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ToonDnsFwd")
             self._thread = threading.Thread(
                 target=self._serve,
                 name="ToonLocalDNSServer",
@@ -205,8 +214,10 @@ class LocalDNSServer:
             self._stop_event.set()
             sock = self._sock
             thread = self._thread
+            pool = self._forward_pool
             self._sock = None
             self._thread = None
+            self._forward_pool = None
             self._bound_port = None
 
         if sock is not None:
@@ -214,6 +225,12 @@ class LocalDNSServer:
                 sock.close()
             except OSError as exc:
                 self.log(f"Waarschuwing bij sluiten DNS-socket: {exc}")
+
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
 
         if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
             thread.join(timeout=2.0)
@@ -254,8 +271,12 @@ class LocalDNSServer:
 
             if qname == INTERCEPT_DOMAIN:
                 self._inc_stat("feed")
-                if client_ip not in self._seen_clients:
-                    self._seen_clients.add(client_ip)
+                is_new_client = False
+                with self._lock:
+                    if client_ip not in self._seen_clients:
+                        self._seen_clients.add(client_ip)
+                        is_new_client = True
+                if is_new_client:
                     self.on_toon_ip(client_ip)
                 if self.on_feed_hit is not None:
                     self.on_feed_hit(client_ip)
@@ -266,7 +287,7 @@ class LocalDNSServer:
                 self.log(f"DNS {client_ip} -> {qname} ({qtype_str}) => leeg NOERROR")
                 return build_empty_reply(data, query, rcode=RCODE_NOERROR)
 
-            if qname in BLOCKED_DOMAINS:
+            if is_blocked_domain(qname):
                 self._inc_stat("blocked")
                 if query.qtype in (QTYPE_A, QTYPE_ANY):
                     self.log(f"DNS {client_ip} -> {qname} ({qtype_str}) => 0.0.0.0 (geblokkeerd)")
@@ -285,6 +306,11 @@ class LocalDNSServer:
             self.log(f"DNS parse-fout van {client_ip}: {exc}")
             return None
 
+    def _handle_and_reply(self, data: bytes, addr: tuple[str, int]) -> None:
+        reply = self._process_packet(data, addr[0])
+        if reply is not None:
+            self._safe_sendto(reply, addr)
+
     def _serve(self) -> None:
         while not self._stop_event.is_set():
             sock = self._sock
@@ -302,6 +328,19 @@ class LocalDNSServer:
                     self.log(f"DNS-socket gestopt door fout: {exc}")
                 break
 
-            reply = self._process_packet(data, addr[0])
-            if reply is not None:
-                self._safe_sendto(reply, addr)
+            needs_forward = False
+            try:
+                q = parse_dns_query(data)
+                needs_forward = q.qname != INTERCEPT_DOMAIN and not is_blocked_domain(q.qname)
+            except Exception:
+                needs_forward = False
+
+            pool = self._forward_pool
+            if needs_forward and pool is not None:
+                try:
+                    pool.submit(self._handle_and_reply, data, addr)
+                    continue
+                except RuntimeError:
+                    pass
+
+            self._handle_and_reply(data, addr)

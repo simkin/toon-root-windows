@@ -313,6 +313,19 @@ class GuiAndSelfTestTests(unittest.TestCase):
                 self.assertTrue((Path(tmpdir) / ".toon_root_settings.json").is_file())
                 self.assertTrue((Path(tmpdir) / ".toon_root_profiles.json").is_file())
 
+                # Oude v1-instelling met payload_port=8081 migreert eenmalig naar 31080
+                root2 = tk.Tk()
+                root2.withdraw()
+                gui2 = ToonRootGUI(root2)
+                try:
+                    settings_file = Path(tmpdir) / ".toon_root_settings.json"
+                    settings_file.write_text('{"payload_port": "8081"}', encoding="utf-8")
+                    gui2.payload_port_var.set("8081")
+                    gui2._load_settings()
+                    self.assertEqual(gui2.payload_port_var.get(), "31080")
+                finally:
+                    gui2._on_close()
+
 
 if __name__ == "__main__":
     unittest.main()

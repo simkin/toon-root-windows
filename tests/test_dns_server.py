@@ -69,13 +69,14 @@ class DnsServerTests(unittest.TestCase):
         self.assertEqual(flags & 0x0F, RCODE_NOERROR)
         self.assertEqual(ancount, 0)
 
-        # 3. Blocked AWS IoT -> 0.0.0.0
-        resp_blk = srv._process_packet(
-            _make_dns_query("iot.eu-west-1.amazonaws.com", QTYPE_A, 0x3333),
-            "192.168.99.77",
-        )
-        assert resp_blk is not None
-        self.assertTrue(resp_blk.endswith(socket.inet_aton("0.0.0.0")))
+        # 3. Blocked AWS IoT (exact + subdomeinen) -> 0.0.0.0
+        for aws_dom in ("iot.eu-west-1.amazonaws.com", "a1b2c3d4-ats.iot.eu-west-1.amazonaws.com"):
+            resp_blk = srv._process_packet(
+                _make_dns_query(aws_dom, QTYPE_A, 0x3333),
+                "192.168.99.77",
+            )
+            assert resp_blk is not None
+            self.assertTrue(resp_blk.endswith(socket.inet_aton("0.0.0.0")))
 
         # 4. Upstream failure -> SERVFAIL instead of silent drop
         srv._forward_query = lambda raw: None  # type: ignore[method-assign]
@@ -96,7 +97,7 @@ class DnsServerTests(unittest.TestCase):
 
         stats = srv.get_stats()
         self.assertEqual(stats["feed"], 3)
-        self.assertEqual(stats["blocked"], 1)
+        self.assertEqual(stats["blocked"], 2)
         self.assertEqual(stats["forwarded"], 1)
         self.assertEqual(stats["errors"], 1)
 

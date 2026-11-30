@@ -65,7 +65,9 @@ install_dropbear_and_password() {
     if [ -n "$ASSET_BASE_URL" ]; then
         log_msg "Downloading ${IPK_NAME} from ${ASSET_BASE_URL}..."
         if curl -fNks --connect-timeout 3 --max-time 30 "${ASSET_BASE_URL}/${IPK_NAME}" -o "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 && [ -s "/tmp/${IPK_NAME}" ]; then
-            opkg install "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 || log_msg "[WARN] opkg install ${IPK_NAME} returned non-zero"
+            opkg install --force-reinstall "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 || \
+                opkg install "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 || \
+                log_msg "[WARN] opkg install ${IPK_NAME} returned non-zero"
         else
             log_msg "[WARN] Failed to fetch ${IPK_NAME}"
         fi
@@ -85,7 +87,7 @@ install_dropbear_and_password() {
     /etc/init.d/iptables restart >> "$LOG_FILE" 2>&1
     iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1
     iptables -I INPUT -p tcp --dport 22 -j ACCEPT >/dev/null 2>&1
-    /etc/init.d/dropbear start >> "$LOG_FILE" 2>&1
+    /etc/init.d/dropbear restart >> "$LOG_FILE" 2>&1 || /etc/init.d/dropbear start >> "$LOG_FILE" 2>&1
     log_msg "SSH (dropbear) started — login: root / password: toon"
 }
 

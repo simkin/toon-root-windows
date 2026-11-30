@@ -55,6 +55,7 @@ MAX_LOG_LINES = 2000
 DEFAULT_TEST_PAYLOAD = (
     "#!/bin/sh\n"
     "iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null\n"
+    "mkdir -p /qmf/www/rsrc\n"
     "echo \"We have connection\" > /qmf/www/rsrc/log\n"
     "echo \"Do not touch the screen of your Toon\" >> /qmf/www/rsrc/log\n"
     "/qmf/bin/bxt -d :happ_usermsg -s Notification -n CreateNotification "
@@ -186,7 +187,7 @@ def run_local_self_test(
         if (
             r_upg.status_code == 200
             and "<DoUpgrade>true</DoUpgrade>" in r_upg.text
-            and f"http://{laptop_ip}:{payload_port}/payload.sh" in r_upg.text
+            and f"curl {laptop_ip}:{payload_port}|sh" in r_upg.text
         ):
             results.append((True, f"Service Center {sc_host}:{sc_port} GetUpgrade injectie OK"))
         else:
@@ -2016,10 +2017,10 @@ class ToonRootGUI:
                 f"GetUpgrade verstuurd, maar Toon haalt {payload_url} nog niet op — controleer firewall/router (zie Live Logs)."
             )
             self._append_log(
-                "DIAGNOSE STAP 3B (4): GetUpgrade is naar de Toon gestuurd, maar er kwam binnen 15s geen GET /payload.sh binnen.\n"
-                f"  1) Test op een telefoon op HETZELFDE Wi-Fi als de Toon of {payload_url} opent.\n"
-                "  2) Controleer Windows Firewall (nieuw Wi-Fi staat vaak op 'Openbaar netwerk') of een antivirus-firewall.\n"
-                "  3) Travelrouter / apart Wi-Fi: zet Client/AP Isolation uit en zorg dat laptop en Toon elkaar op deze poort mogen bereiken.\n"
+                "DIAGNOSE STAP 3B (4): GetUpgrade is naar de Toon gestuurd, maar er kwam binnen 15s geen payload-verzoek binnen.\n"
+                f"  1) Test op een telefoon op HETZELFDE Wi-Fi als de Toon of {payload_url} het script toont (let op: mét /payload.sh; zonder pad geeft :31080 namelijk '{{}}').\n"
+                "  2) Controleer in de GetUpgrade-regel hierboven wat 'ver=' meldt: staat de Toon nog op 5.xx.100 of nieuwere stock-firmware i.p.v. recovery 4.9.x, voer dan eerst factory recovery uit.\n"
+                "  3) Controleer Windows Firewall (nieuw Wi-Fi staat vaak op 'Openbaar netwerk') of een antivirus-firewall, en Client/AP Isolation op de router.\n"
                 "  4) Heeft de router internet? Haal de WAN-kabel tijdelijk los of blokkeer TCP/443 en TCP/8883 voor de Toon tijdens activatie/rooten."
             )
 
@@ -3758,6 +3759,8 @@ class ToonRootGUI:
                 val = data.get(key)
                 if isinstance(val, str) and val.strip():
                     var.set(val.strip())
+            if data.get("settings_version", 1) < 2 and self.payload_port_var.get().strip() == "8081":
+                self.payload_port_var.set("31080")
             if isinstance(data.get("auto_save_key"), bool):
                 self.auto_save_key_var.set(data["auto_save_key"])
             if data.get("router_mode") in ("unifi", "manual"):
@@ -3934,6 +3937,7 @@ class ToonRootGUI:
     def _save_settings(self) -> None:
         """Sla niet-geheime UI-instellingen op (zonder API-key of Wi-Fi wachtwoord)."""
         data = {
+            "settings_version": 2,
             "upstream_dns": self.upstream_dns_var.get().strip(),
             "payload_port": self.payload_port_var.get().strip(),
             "unifi_url": self.unifi_url_var.get().strip(),
