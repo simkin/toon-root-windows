@@ -292,7 +292,7 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertEqual(root.clipboard_get(), checks_txt)
                     self.assertEqual(gui.payload_port_var.get(), "31080")
 
-                    # Payload watchdog + automatische firmware-alert in Stap 3B
+                    # Begeleide alerts voor DNS-, SC-, activatie-, firmware- en payload-stadia in Stap 3B
                     fake_wait_rt = MagicMock()
                     fake_wait_rt.is_running = True
                     fake_wait_rt.payload_delivered = False
@@ -303,19 +303,35 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     fake_wait_rt.detected_ver = "5.49.100"
                     fake_wait_rt.dpc_subscriptions_seen = True
                     gui.toon_runtime = fake_wait_rt
+
+                    gui._reset_live_checks()
+                    gui._schedule_stage_watchdog("dns", delay_ms=10)
+                    root.after(40, root.quit)
+                    root.mainloop()
+                    self.assertTrue(gui.live_alert_frame.winfo_manager())
+                    self.assertIn("DNS-verzoek", gui.live_alert_var.get())
+                    self.assertTrue(gui.btn_alert_router.winfo_manager())
+
+                    gui._on_runtime_event("register_quby", "eneco-1")
+                    root.update()
+                    self.assertTrue(gui.live_alert_frame.winfo_manager())
+                    self.assertIn("Activatie geaccepteerd", gui.live_alert_var.get())
+
                     gui._on_runtime_event("firmware_warning", "nxt|5.49.100")
                     root.update()
-                    self.assertTrue(gui.live_alert_label.winfo_manager())
+                    self.assertTrue(gui.live_alert_frame.winfo_manager())
                     self.assertIn("5.49.100", gui.live_alert_var.get())
                     self.assertIn("4.9.x", gui.live_alert_var.get())
+                    self.assertTrue(gui.btn_alert_recovery.winfo_manager())
+
                     gui._schedule_payload_watchdog(delay_ms=10)
                     root.after(40, root.quit)
                     root.mainloop()
-                    self.assertIn(">15s", gui._live_checks["payload"].cget("text"))
                     self.assertIn("5.49.100", gui._live_checks["payload"].cget("text"))
+                    self.assertIn("4.9.x", gui.live_alert_var.get())
                     self.assertIn("DIAGNOSE STAP 3B (4)", gui.log_box.get("1.0", "end-1c"))
                     gui._clear_live_alert()
-                    self.assertFalse(gui.live_alert_label.winfo_manager())
+                    self.assertFalse(gui.live_alert_frame.winfo_manager())
                     gui._cancel_payload_watchdog()
                     gui.toon_runtime = None
                 finally:

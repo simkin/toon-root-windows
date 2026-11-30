@@ -245,6 +245,13 @@ class ToonRootGUI:
         self._log_poll_stop: threading.Event | None = None
         self._log_poll_thread: threading.Thread | None = None
         self._payload_watchdog_id: str | None = None
+        self._stage_state: dict[str, bool] = {
+            "dns": False,
+            "sc": False,
+            "activation": False,
+            "upgrade": False,
+            "payload": False,
+        }
 
         self._step_badges: dict[str, tk.Label] = {}
         self._live_checks: dict[str, tk.Label] = {}
@@ -1103,20 +1110,58 @@ class ToonRootGUI:
             self._live_checks[key] = lbl
 
         self.live_alert_var = tk.StringVar(value="")
-        self.live_alert_label = tk.Label(
+        self.live_alert_frame = tk.Frame(
             live_box,
-            textvariable=self.live_alert_var,
-            anchor="w",
-            justify="left",
-            wraplength=980,
             bg="#fef3c7",
-            fg="#92400e",
-            font=("Segoe UI", 9, "bold"),
             padx=8,
-            pady=5,
+            pady=6,
             highlightthickness=1,
             highlightbackground="#f59e0b",
         )
+        self.live_alert_label = tk.Label(
+            self.live_alert_frame,
+            textvariable=self.live_alert_var,
+            anchor="w",
+            justify="left",
+            wraplength=960,
+            bg="#fef3c7",
+            fg="#92400e",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.live_alert_label.pack(fill="x")
+        self.live_alert_btn_row = tk.Frame(self.live_alert_frame, bg="#fef3c7")
+        self.live_alert_btn_row.pack(fill="x", pady=(4, 0))
+        self.btn_alert_fw = ttk.Button(
+            self.live_alert_btn_row,
+            text="Windows Firewall Openzetten",
+            command=self._add_firewall_rules,
+        )
+        self.btn_alert_recovery = ttk.Button(
+            self.live_alert_btn_row,
+            text="Open Recovery Stappen",
+            command=self._show_activation_recovery_help,
+        )
+        self.btn_alert_router = ttk.Button(
+            self.live_alert_btn_row,
+            text="Controleer Router / DNS",
+            command=lambda: self.notebook.select(1),
+        )
+        self.btn_alert_selftest = ttk.Button(
+            self.live_alert_btn_row,
+            text="Test Lokale Servers",
+            command=self._run_selftest,
+        )
+        self.btn_alert_hide = ttk.Button(
+            self.live_alert_btn_row,
+            text="Sluiten",
+            command=self._clear_live_alert,
+        )
+        self._alert_action_buttons = {
+            "fw": self.btn_alert_fw,
+            "recovery": self.btn_alert_recovery,
+            "router": self.btn_alert_router,
+            "selftest": self.btn_alert_selftest,
+        }
 
         self.ssh_row = ttk.Frame(live_box, style="Card.TFrame")
         self.ssh_row.pack(fill="x", pady=(4, 0))
@@ -2007,25 +2052,41 @@ class ToonRootGUI:
                 pass
             self._payload_watchdog_id = None
 
-    def _show_live_alert(self, message: str, *, level: str = "warn") -> None:
-        if level == "err":
-            self.live_alert_label.configure(
-                bg="#fee2e2", fg="#991b1b", highlightbackground="#dc2626"
-            )
-        else:
-            self.live_alert_label.configure(
-                bg="#fef3c7", fg="#92400e", highlightbackground="#f59e0b"
-            )
+    def _show_live_alert(
+        self,
+        message: str,
+        *,
+        level: str = "warn",
+        actions: tuple[str, ...] = ("hide",),
+    ) -> None:
+        themes = {
+            "err": ("#fee2e2", "#991b1b", "#dc2626"),
+            "warn": ("#fef3c7", "#92400e", "#f59e0b"),
+            "info": ("#eff6ff", "#1e3a8a", "#3b82f6"),
+        }
+        bg, fg, border = themes.get(level, themes["warn"])
+        self.live_alert_frame.configure(bg=bg, highlightbackground=border)
+        self.live_alert_label.configure(bg=bg, fg=fg)
+        self.live_alert_btn_row.configure(bg=bg)
         self.live_alert_var.set(message)
-        if not self.live_alert_label.winfo_manager():
-            self.live_alert_label.pack(fill="x", pady=(4, 2), before=self.ssh_row)
+
+        for btn in (*self._alert_action_buttons.values(), self.btn_alert_hide):
+            btn.pack_forget()
+        for key in actions:
+            btn = self._alert_action_buttons.get(key)
+            if btn is not None:
+                btn.pack(side="left", padx=(0, 6))
+        self.btn_alert_hide.pack(side="right")
+
+        if not self.live_alert_frame.winfo_manager():
+            self.live_alert_frame.pack(fill="x", pady=(4, 2), before=self.ssh_row)
 
     def _clear_live_alert(self) -> None:
         self.live_alert_var.set("")
-        if self.live_alert_label.winfo_manager():
-            self.live_alert_label.pack_forget()
+        if self.live_alert_frame.winfo_manager():
+            self.live_alert_frame.pack_forget()
 
-    def _schedule_payload_watchdog(self, delay_ms: int = 15000) -> None:
+    def _schedule_stage_watchdog(self, stage: str, delay_ms: int = 15000) -> None:
         self._cancel_payload_watchdog()
         if self._is_closing:
             return
@@ -2033,67 +2094,117 @@ class ToonRootGUI:
         def _on_timeout() -> None:
             self._payload_watchdog_id = None
             rt = self.toon_runtime
-            if self._is_closing or rt is None or not rt.is_running or rt.payload_delivered:
+            if self._is_closing or rt is None or not rt.is_running:
                 return
-            pl_port = rt.bound_payload_port or rt.payload_port
-            payload_url = f"http://{rt.laptop_ip}:{pl_port}/payload.sh"
-            fw_ver = rt.detected_ver or ""
-            fw_arch = rt.detected_arch or ""
-            fw_tag = f"{fw_arch} {fw_ver}".strip()
-            lbl = self._live_checks.get("payload")
-            if lbl is not None:
-                lbl.configure(
-                    text=(
-                        f"[!] 4. Wacht al >15s op payload ({payload_url}) — "
-                        + (f"gedetecteerde firmware: {fw_tag}" if fw_tag else "controleer firewall/router")
-                    ),
-                    fg="#b45309",
-                    font=("Segoe UI", 10, "bold"),
-                )
-            self._set_step_state("payload", "error")
-            if fw_ver and re.match(r"^5\.\d+\.100$", fw_ver):
-                alert_msg = (
-                    f"LET OP: Toon draait op firmware {fw_tag} (AWS IoT-testgroep).\n"
-                    "Op deze versie werkt de GetUpgrade-injectie niet. Voer eerst volledige Toon 2 recovery naar 4.9.x uit "
-                    "(resetknop onderaan vasthouden tot na de melding dat hij over 3 seconden herstart)."
-                )
-                alert_lvl = "err"
-            elif fw_ver or rt.dpc_subscriptions_seen:
-                fw_desc = fw_tag if fw_tag else "nieuwere 5.x-firmware (/dpc/subscriptions gedetecteerd)"
-                alert_msg = (
-                    f"LET OP: GetUpgrade verstuurd (firmware: {fw_desc}), maar Toon haalt geen payload op.\n"
-                    "• Controleer of Toon na recovery/activatie niet opnieuw is geüpdatet (voer zo nodig recovery naar 4.9.x uit en houd resetknop vast tot 'over 3 seconden herstart').\n"
-                    f"• Controleer firewall / router-isolatie en test {payload_url} (mét /payload.sh) vanaf een telefoon op hetzelfde Wi-Fi."
-                )
-                alert_lvl = "warn"
-            else:
-                alert_msg = (
-                    f"LET OP: GetUpgrade verstuurd, maar Toon haalt {payload_url} na 15s nog niet op.\n"
-                    "• Controleer Windows Firewall (Openbaar netwerk), antivirus en Client/AP Isolation op de router.\n"
-                    "• Haal bij internet op de (travel)router tijdelijk WAN los of blokkeer TCP/443 & TCP/8883."
-                )
-                alert_lvl = "warn"
 
-            self._show_live_alert(alert_msg, level=alert_lvl)
-            self.set_status(
-                f"GetUpgrade verstuurd ({fw_tag or 'onbekende fw'}), maar Toon haalt {payload_url} niet op — zie melding in Stap 3B."
-            )
-            self._append_log(
-                "DIAGNOSE STAP 3B (4): GetUpgrade is naar de Toon gestuurd"
-                + (f" (firmware={fw_tag})" if fw_tag else "")
-                + ", maar er kwam binnen 15s geen payload-verzoek binnen.\n"
-                f"  1) Test op een telefoon op HETZELFDE Wi-Fi als de Toon of {payload_url} het script toont (let op: mét /payload.sh; zonder pad geeft :31080 namelijk '{{}}').\n"
-                "  2) Controleer gedetecteerde firmware: staat de Toon op 5.xx.100 of nieuwere stock-firmware i.p.v. recovery 4.9.x, rond dan eerst factory recovery naar 4.9.x volledig af.\n"
-                "  3) Controleer Windows Firewall (nieuw Wi-Fi staat vaak op 'Openbaar netwerk') of een antivirus-firewall, en Client/AP Isolation op de router.\n"
-                "  4) Heeft de router internet? Haal de WAN-kabel tijdelijk los of blokkeer TCP/443 en TCP/8883 voor de Toon tijdens activatie/rooten."
-            )
+            laptop_ip = rt.laptop_ip
+            pl_port = rt.bound_payload_port or rt.payload_port
+            payload_url = f"http://{laptop_ip}:{pl_port}/payload.sh"
+
+            if stage == "dns" and not self._stage_state["dns"]:
+                self._show_live_alert(
+                    f"Nog geen DNS-verzoek van de Toon ontvangen.\n"
+                    f"1) Verbind de Toon met het test-Wi-Fi (2.4 GHz voor Toon 1).\n"
+                    f"2) Controleer in je router-instellingen of DHCP DNS staat ingesteld op {laptop_ip} (zonder secundaire DNS).",
+                    level="warn",
+                    actions=("router", "selftest"),
+                )
+                self.set_status("Wacht op Toon DNS-verzoek — controleer Wi-Fi en router-DNS.")
+                return
+
+            if stage == "sc" and not self._stage_state["sc"]:
+                self._show_live_alert(
+                    "Toon gebruikt nu jouw DNS, maar bereikt poort 31080 (Service Center) nog niet.\n"
+                    "1) Klik hieronder op 'Windows Firewall Openzetten' (nieuw Wi-Fi staat vaak op Openbaar netwerk).\n"
+                    "2) Controleer of Client/AP Isolation op het aparte Wi-Fi uitstaat.\n"
+                    "3) Heeft je router internet? Haal tijdelijk de WAN-kabel los of blokkeer TCP/443 & 8883, en herstart de Toon.",
+                    level="warn",
+                    actions=("fw", "router", "recovery"),
+                )
+                self.set_status("DNS ontvangen, wacht op poort 31080 — controleer firewall of TCP/443.")
+                return
+
+            if stage == "upgrade" and not self._stage_state["upgrade"]:
+                if self._stage_state["activation"]:
+                    msg = (
+                        "Activatie-stap is verwerkt! Rond nu op het Toon-scherm af:\n"
+                        "1) Accepteer het scherm met lege instellingen.\n"
+                        "2) Wacht 10 seconden en haal de Toon even van de stroom.\n"
+                        "3) Tik na herstart op 'Klaar'/'Finish' en ga naar Instellingen → Software."
+                    )
+                else:
+                    msg = (
+                        "Service Center is verbonden met de Toon! Ga nu op het Toon-scherm naar:\n"
+                        "Menu → Instellingen → Software (of herstart de Toon via Instellingen → Software → Herstart)."
+                    )
+                self._show_live_alert(msg, level="info", actions=("recovery",))
+                self.set_status("Service Center verbonden — ga op de Toon naar Instellingen -> Software.")
+                return
+
+            if stage == "payload" and not rt.payload_delivered:
+                fw_ver = rt.detected_ver or ""
+                fw_arch = rt.detected_arch or ""
+                fw_tag = f"{fw_arch} {fw_ver}".strip()
+                lbl = self._live_checks.get("payload")
+                if lbl is not None:
+                    lbl.configure(
+                        text=(
+                            f"[!] 4. Toon haalt payload nog niet op — "
+                            + (f"gedetecteerde firmware: {fw_tag}" if fw_tag else "zie actieadvies hieronder")
+                        ),
+                        fg="#b45309",
+                        font=("Segoe UI", 10, "bold"),
+                    )
+                self._set_step_state("payload", "error")
+                if fw_ver and re.match(r"^5\.\d+\.100$", fw_ver):
+                    alert_msg = (
+                        f"Toon draait op firmware {fw_tag} (AWS IoT-testgroep).\n"
+                        "Op deze versie werkt deze root-methode niet. Zet de Toon eerst terug naar recovery-firmware 4.9.x:\n"
+                        "• Houd de resetknop onderaan het scherm ingedrukt tijdens herstart -> tik op het scherm -> "
+                        "BLIJF vasthouden tot na de melding 'over 3 seconden herstart'."
+                    )
+                    alert_lvl = "err"
+                    alert_actions: tuple[str, ...] = ("recovery",)
+                elif fw_ver or rt.dpc_subscriptions_seen:
+                    fw_desc = fw_tag if fw_tag else "nieuwere 5.x-firmware"
+                    alert_msg = (
+                        f"GetUpgrade verstuurd naar {fw_desc}, maar de Toon haalt de payload niet op.\n"
+                        "• Staat de Toon niet op recovery 4.9.x (bijv. door een automatische update na activatie)? "
+                        "Voer dan eerst Toon 2 recovery naar 4.9.x uit (houd resetknop vast tot na 'over 3 seconden herstart').\n"
+                        "• Zit hij wél op 4.9.x/5.0.x? Klik op 'Windows Firewall Openzetten' en haal tijdelijk WAN/internet van de router los."
+                    )
+                    alert_lvl = "warn"
+                    alert_actions = ("recovery", "fw", "router")
+                else:
+                    alert_msg = (
+                        f"GetUpgrade verstuurd, maar de Toon haalt de payload op {payload_url} na 15s nog niet op.\n"
+                        "• Klik op 'Windows Firewall Openzetten' en schakel een eventuele aparte antivirus-firewall tijdelijk uit.\n"
+                        "• Zet Client/AP Isolation op de router uit en haal bij internet op de router tijdelijk WAN los (of blokkeer TCP/443 & 8883)."
+                    )
+                    alert_lvl = "warn"
+                    alert_actions = ("fw", "router", "recovery")
+
+                self._show_live_alert(alert_msg, level=alert_lvl, actions=alert_actions)
+                self.set_status(
+                    f"Wacht op payload ({fw_tag or 'onbekende firmware'}) — volg de aanwijzing in Stap 3B."
+                )
+                self._append_log(
+                    "DIAGNOSE STAP 3B (4): GetUpgrade is naar de Toon gestuurd"
+                    + (f" (firmware={fw_tag})" if fw_tag else "")
+                    + ", maar er kwam binnen 15s geen payload-verzoek binnen."
+                )
 
         self._payload_watchdog_id = self.root.after(delay_ms, _on_timeout)
+
+    def _schedule_payload_watchdog(self, delay_ms: int = 15000) -> None:
+        self._schedule_stage_watchdog("payload", delay_ms=delay_ms)
 
     def _reset_live_checks(self) -> None:
         self._cancel_payload_watchdog()
         self._stop_toon_log_polling()
         self._clear_live_alert()
+        for k in self._stage_state:
+            self._stage_state[k] = False
         self._detected_toon_ip = ""
         self._set_live_check("dns", False, "1. DNS-verzoek feed.hae.int ontvangen (wacht op Toon...)")
         self._set_live_check("service_center", False, "2. Service Center contact (:31080 token / Boxtalk)")
@@ -3463,20 +3574,41 @@ class ToonRootGUI:
     def _on_runtime_event(self, event_name: str, detail: str) -> None:
         def _update() -> None:
             if event_name == "token_requested":
+                self._stage_state["sc"] = True
                 self._set_live_check(
                     "service_center",
                     True,
                     f"2. Service Center actief — token aangevraagd door {detail}",
                 )
                 self._set_step_state("toon_contact", "active")
+                if not self._stage_state["upgrade"]:
+                    self._clear_live_alert()
+                    self._schedule_stage_watchdog("upgrade", delay_ms=15000)
             elif event_name in ("activation_info", "register_quby", "boxtalk"):
+                self._stage_state["sc"] = True
+                if event_name in ("activation_info", "register_quby"):
+                    self._stage_state["activation"] = True
                 self._set_live_check(
                     "service_center",
                     True,
                     f"2. Service Center actief — Boxtalk/activatie ({detail})",
                 )
                 self._set_step_state("toon_contact", "active")
+                if event_name == "register_quby" and not self._stage_state["upgrade"]:
+                    self._show_live_alert(
+                        "Activatie geaccepteerd! Rond nu op de Toon af:\n"
+                        "1) Accepteer lege instellingen -> wacht 10 sec -> herstart Toon (stroom eraf/erop).\n"
+                        "2) Tik na herstart op 'Klaar'/'Finish' en ga naar Instellingen → Software.",
+                        level="info",
+                        actions=("recovery",),
+                    )
+                    self._cancel_payload_watchdog()
+                elif not self._stage_state["upgrade"]:
+                    self._clear_live_alert()
+                    self._schedule_stage_watchdog("upgrade", delay_ms=15000)
             elif event_name == "upgrade_sent":
+                self._stage_state["sc"] = True
+                self._stage_state["upgrade"] = True
                 rt = self.toon_runtime
                 fw_label = ""
                 if rt is not None and (rt.detected_arch or rt.detected_ver):
@@ -3487,20 +3619,24 @@ class ToonRootGUI:
                     f"3. GetUpgrade injectie verstuurd ({detail}{fw_label})",
                 )
                 self._set_step_state("toon_contact", "done")
+                self._clear_live_alert()
                 self._schedule_payload_watchdog()
             elif event_name == "firmware_warning":
                 arch_v, _, ver_v = detail.partition("|")
                 fw_desc = f"{arch_v} {ver_v}".strip() if arch_v else detail
                 self._show_live_alert(
-                    f"LET OP: Toon meldt firmware {fw_desc} (AWS IoT-testgroep). "
-                    "Hierop werkt de GetUpgrade-injectie meestal niet: rond eerst Toon 2 recovery naar 4.9.x volledig af "
-                    "(houd resetknop onderaan ingedrukt tot na de melding 'over 3 seconden herstart').",
+                    f"Toon meldt firmware {fw_desc} (AWS IoT-testgroep).\n"
+                    "Op deze versie werkt de software-injectie meestal niet. Rond eerst Toon 2 recovery naar 4.9.x volledig af:\n"
+                    "• Houd de resetknop onderaan het scherm ingedrukt tijdens herstart -> tik op het scherm -> "
+                    "BLIJF vasthouden tot na de melding 'over 3 seconden herstart'.",
                     level="err",
+                    actions=("recovery",),
                 )
                 self.set_status(
                     f"Waarschuwing: firmware {fw_desc} gedetecteerd — voer eerst volledige recovery naar 4.9.x uit."
                 )
             elif event_name == "payload_delivered":
+                self._stage_state["payload"] = True
                 self._cancel_payload_watchdog()
                 self._clear_live_alert()
                 self._detected_toon_ip = detail
@@ -3557,12 +3693,29 @@ class ToonRootGUI:
                                     True,
                                     f"5. Toon afgerond! SSH: ssh root@{toon_ip} (wachtwoord: toon)",
                                 )
+                                self._show_live_alert(
+                                    f"Klaar! Je Toon ({toon_ip}) is succesvol geroot. "
+                                    "Je kunt nu verbinden via 'Open SSH' (root / toon) en daarna op 'Stop Alles' klikken.",
+                                    level="info",
+                                )
                                 self.set_status(
                                     f"Toon root-script afgerond! Verbind via ssh root@{toon_ip} (wachtwoord: toon)."
                                 )
 
                             self._safe_ui(_done_ui)
                             return
+
+                        phase_text = ""
+                        if "Installed " in joined:
+                            phase_text = "5. Toon bezig — apps / ToonStore installeren..."
+                        elif "SSH (dropbear) started" in joined:
+                            phase_text = "5. Toon bezig — SSH actief, instellingen & certificaten bijwerken..."
+                        elif "Detected device:" in joined:
+                            phase_text = "5. Toon bezig — apparaat herkend, SSH (dropbear) installeren..."
+                        if phase_text:
+                            self._safe_ui(
+                                lambda txt=phase_text: self._set_live_check("toon_log", False, txt)
+                            )
                 except Exception:
                     pass
                 stop_evt.wait(1.5)
@@ -3571,11 +3724,17 @@ class ToonRootGUI:
                 self._append_log(
                     f"Polling van {url} gestopt zonder eindmarkering (Toon is mogelijk al herstart). Controleer met 'Open SSH' op {toon_ip}."
                 )
-                self._safe_ui(
-                    lambda: self.set_status(
+                def _timeout_poll_ui() -> None:
+                    self._show_live_alert(
+                        f"Toon ({toon_ip}) is vermoedelijk al herstart na uitvoeren van het script. "
+                        "Klik op 'Open SSH' hieronder om te controleren of SSH (wachtwoord: toon) werkt.",
+                        level="info",
+                    )
+                    self.set_status(
                         f"Geen verdere log-updates op {toon_ip} — Toon is mogelijk al herstart; probeer SSH (root / toon)."
                     )
-                )
+
+                self._safe_ui(_timeout_poll_ui)
 
         thr = threading.Thread(target=_poll, name="ToonLogPoller", daemon=True)
         self._log_poll_thread = thr
@@ -3590,6 +3749,7 @@ class ToonRootGUI:
         self._append_log(f"Gedetecteerd Toon/client IP via DNS: {client_ip}")
 
         def _update() -> None:
+            self._stage_state["dns"] = True
             if not self._detected_toon_ip and is_valid_ipv4(client_ip):
                 self._detected_toon_ip = client_ip
                 self.toon_ssh_var.set(f"Toon IP: {client_ip}  |  SSH na root: ssh root@{client_ip} (wachtwoord: toon)")
@@ -3601,6 +3761,9 @@ class ToonRootGUI:
                 f"1. DNS feed.hae.int opgevraagd door {client_ip}",
             )
             self._set_step_state("toon_contact", "active")
+            if not self._stage_state["sc"]:
+                self._clear_live_alert()
+                self._schedule_stage_watchdog("sc", delay_ms=15000)
 
         self._safe_ui(_update)
 
@@ -3742,6 +3905,7 @@ class ToonRootGUI:
         self.btn_stop.configure(state="normal")
         self.btn_selftest.configure(state="normal")
         self._set_step_state("servers", "done")
+        self._schedule_stage_watchdog("dns", delay_ms=25000)
         self.set_status(
             f"Actief op {laptop_ip} (DNS :53, Service Center :31080, Payload :{payload_port}) — verbind Toon met test-Wi-Fi."
         )
