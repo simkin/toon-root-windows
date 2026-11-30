@@ -307,6 +307,16 @@ def get_port_owners(port: int, proto: str = "udp") -> list[str]:
     return owners
 
 
+def _parse_netsh_rule_fields(output: str) -> dict[str, str]:
+    """Parse key: value velden uit spatie-opgevulde `netsh advfirewall` regeluitvoer."""
+    fields: dict[str, str] = {}
+    for line in (output or "").splitlines():
+        m = re.match(r"^\s*([^:]+?)\s*:\s*(.+?)\s*$", line)
+        if m:
+            fields[m.group(1).strip().lower()] = m.group(2).strip()
+    return fields
+
+
 def check_windows_firewall_rules(payload_port: int) -> tuple[bool, list[str]]:
     """Controleer of de ToonRoot Windows Firewall-regels bestaan en de actieve payload-poort dekken."""
     if os.name != "nt":
@@ -338,13 +348,34 @@ def check_windows_firewall_rules(payload_port: int) -> tuple[bool, list[str]]:
             issues.append(f"{rule_name} (poort {expected_port}) ontbreekt")
             continue
 
-        lower_out = out.lower()
-        if "enabled: no" in lower_out or "ingeschakeld: nee" in lower_out:
+        fields = _parse_netsh_rule_fields(out)
+        enabled_val = (fields.get("enabled") or fields.get("ingeschakeld") or "").lower()
+        if enabled_val in ("no", "nee"):
             issues.append(f"{rule_name} staat uitgeschakeld")
             continue
 
-        if rule_name == "ToonRoot-Payload" and not re.search(rf"\b{re.escape(expected_port)}\b", out):
-            issues.append(f"{rule_name} dekt huidige poort {expected_port} niet")
+        dir_val = (fields.get("direction") or fields.get("richting") or "").lower()
+        if dir_val and dir_val not in ("in", "inkomend", "inbound"):
+            issues.append(f"{rule_name} staat niet op inkomend verkeer ({dir_val})")
+            continue
+
+        action_val = (fields.get("action") or fields.get("actie") or "").lower()
+        if action_val and action_val not in ("allow", "toestaan"):
+            issues.append(f"{rule_name} blokkeert verkeer ({action_val})")
+            continue
+
+        if rule_name == "ToonRoot-Payload":
+            port_field = (
+                fields.get("localport")
+                or fields.get("lokale poort")
+                or fields.get("local port")
+                or ""
+            )
+            port_haystack = port_field or out
+            if port_field.lower() not in ("any", "alle") and not re.search(
+                rf"\b{re.escape(expected_port)}\b", port_haystack
+            ):
+                issues.append(f"{rule_name} dekt huidige poort {expected_port} niet")
 
     return len(issues) == 0, issues
 

@@ -44,7 +44,9 @@ open_initial_firewall() {
     if [ -d /etc/rcS.d ] && [ ! -f /etc/rcS.d/S39fixiptables ]; then
         cat <<'EOF' > /etc/rcS.d/S39fixiptables
 #!/bin/sh
-sed -i '/-A INPUT -j HCB-INPUT/a\#allow local input for rooted Toon\n-I INPUT -j ACCEPT' /etc/default/iptables.conf 2>/dev/null
+if [ -f /etc/default/iptables.conf ] && ! grep -q -- "-I INPUT -j ACCEPT" /etc/default/iptables.conf 2>/dev/null; then
+    sed -i '/-A INPUT -j HCB-INPUT/a\#allow local input for rooted Toon\n-I INPUT -j ACCEPT' /etc/default/iptables.conf 2>/dev/null
+fi
 EOF
         chmod +x /etc/rcS.d/S39fixiptables 2>/dev/null
     fi
@@ -140,6 +142,7 @@ disable_quby_vpn_and_telemetry() {
         sed -i 's~<ElectricityDisplay>0</ElectricityDisplay>~<ElectricityDisplay>1</ElectricityDisplay>~g' "$CFG_SCSYNC"
         sed -i 's~<GasDisplay>0</GasDisplay>~<GasDisplay>1</GasDisplay>~g' "$CFG_SCSYNC"
         sed -i 's~<EndDate>[^<]*</EndDate>~<EndDate>-1</EndDate>~g' "$CFG_SCSYNC"
+        sed -i 's/<feature>boilerMonitoring<\/feature>//g; s/<feature>wasteChecker<\/feature>//g' "$CFG_SCSYNC"
         if [ "$ARCH" = "nxt" ] && ! tr -d ' \t\r\n' < "$CFG_SCSYNC" | grep -q "<feature>displayAutoBrightness"; then
             sed -i 's~</features>~<feature>displayAutoBrightness</feature></features>~' "$CFG_SCSYNC"
         fi
@@ -162,7 +165,6 @@ disable_quby_vpn_and_telemetry() {
         done
         sed -i 's/"appWeather" *: "weather\(Int\)\{0,1\}"/"appWeather": ""/g' "$TENANT_JSON"
         sed -i 's/"nl_NL"$/"nl_NL","en_GB"/' "$TENANT_JSON"
-        sed -i 's/<feature>boilerMonitoring<\/feature>//g; s/<feature>wasteChecker<\/feature>//g' "$TENANT_JSON"
     fi
 
     rm -f /HCBv2/etc/start.d/happ_weather /HCBv2/etc/start.d/happ_kpi /HCBv2/etc/start.d/hcb_log
@@ -208,7 +210,7 @@ install_bundled_qml_app() {
     APP="$1"
     OPKG_REMOVE="${2:-0}"
     [ -n "$ASSET_BASE_URL" ] || return 1
-    VER=$(curl -fNks --connect-timeout 3 --max-time 6 "${ASSET_BASE_URL}/${APP}-version.txt" | tr -d '\r\n')
+    VER=$(curl -fNks --connect-timeout 3 --max-time 12 "${ASSET_BASE_URL}/${APP}-version.txt" | tr -d '\r\n')
     case "$VER" in
         "" | *[!A-Za-z0-9._-]*)
             log_msg "[WARN] Invalid version string for ${APP}"
@@ -262,6 +264,7 @@ install_ui_mods_and_toonstore() {
                 rm -f "/tmp/${ZIP_NAME}"
                 log_msg "Installed UI mod ${ZIP_NAME}"
             else
+                rm -f "/tmp/${ZIP_NAME}"
                 log_msg "[INFO] No UI mod zip available for ${ARCH}-${RUNNINGVERSION} (SSH/root still works)"
             fi
         fi

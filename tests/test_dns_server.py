@@ -10,6 +10,7 @@ from toon_root.dns_server import (
     RCODE_SERVFAIL,
     LocalDNSServer,
     build_a_reply,
+    is_self_loop_upstream,
     parse_dns_query,
 )
 
@@ -148,6 +149,23 @@ class DnsServerTests(unittest.TestCase):
         srv._serve()
         self.assertTrue(done_evt.is_set())
         self.assertGreaterEqual(calls["n"], 2)
+
+    def test_self_loop_upstream_is_blocked(self):
+        self.assertTrue(is_self_loop_upstream("0.0.0.0", "127.0.0.1", "192.168.99.10"))
+        self.assertTrue(is_self_loop_upstream("0.0.0.0", "192.168.99.10", "192.168.99.10"))
+        self.assertTrue(is_self_loop_upstream("192.168.99.10", "192.168.99.10", "192.168.99.10"))
+        self.assertFalse(is_self_loop_upstream("0.0.0.0", "1.1.1.1", "192.168.99.10"))
+
+        logs: list[str] = []
+        srv = LocalDNSServer(
+            listen_ip="0.0.0.0",
+            target_ip="192.168.99.10",
+            upstream_dns="127.0.0.1",
+            log_fn=logs.append,
+            on_toon_ip_fn=lambda _: None,
+        )
+        self.assertIsNone(srv._forward_query(_make_dns_query("example.com", QTYPE_A, 0x7777)))
+        self.assertTrue(any("DNS-lus" in ln or "doorsturen" in ln for ln in logs))
 
 
 if __name__ == "__main__":

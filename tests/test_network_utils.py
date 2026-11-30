@@ -187,6 +187,47 @@ class NetworkUtilsTests(unittest.TestCase):
         self.assertTrue(ok3)
         self.assertEqual(issues3, [])
 
+        # Echte spatie-opgevulde netsh-uitvoer (Engels/Nederlands, uitgeschakeld / verkeerde richting / Block)
+        padded_bad = [
+            MagicMock(
+                returncode=0,
+                stdout=(
+                    "Rule Name:                            ToonRoot-DNS\n"
+                    "Enabled:                              No\n"
+                    "Direction:                            In\n"
+                    "Action:                               Allow\n"
+                ),
+            ),
+            MagicMock(
+                returncode=0,
+                stdout=(
+                    "Regelnaam:                            ToonRoot-ServiceCenter\n"
+                    "Ingeschakeld:                         Ja\n"
+                    "Richting:                             Out\n"
+                    "Actie:                                Toestaan\n"
+                ),
+            ),
+            MagicMock(
+                returncode=0,
+                stdout=(
+                    "Rule Name:                            ToonRoot-Payload\n"
+                    "Enabled:                              Yes\n"
+                    "Direction:                            In\n"
+                    "LocalPort:                            8082\n"
+                    "Action:                               Block\n"
+                ),
+            ),
+        ]
+        with patch("toon_root.network_utils.os.name", "nt"), patch(
+            "toon_root.network_utils.subprocess.run", side_effect=padded_bad
+        ):
+            ok4, issues4 = check_windows_firewall_rules(8082)
+        self.assertFalse(ok4)
+        self.assertEqual(len(issues4), 3)
+        self.assertIn("uitgeschakeld", issues4[0])
+        self.assertIn("inkomend", issues4[1])
+        self.assertIn("blokkeert", issues4[2])
+
 
 if __name__ == "__main__":
     unittest.main()

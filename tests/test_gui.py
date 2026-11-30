@@ -1,11 +1,18 @@
 import tempfile
+import time
 import tkinter as tk
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from toon_root.dns_server import LocalDNSServer
-from toon_root.gui import CREDITS_REPOS, SELF_CONTAINED_ROOT_PAYLOAD, ToonRootGUI, run_local_self_test
+from toon_root.gui import (
+    CREDITS_REPOS,
+    SELF_CONTAINED_ROOT_PAYLOAD,
+    ToonRootGUI,
+    build_payload_timeout_guidance,
+    run_local_self_test,
+)
 from toon_root.http_servers import PAYLOAD_BASE_URL_TOKEN, ToonRootRuntime
 
 
@@ -317,11 +324,18 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertTrue(gui.live_alert_frame.winfo_manager())
                     self.assertIn("Activatie geaccepteerd", gui.live_alert_var.get())
 
+                    # Latere token/boxtalk polling voor GetUpgrade mag activatie-uitleg niet wegwissen
+                    gui._on_runtime_event("token_requested", "eneco-1")
+                    gui._on_runtime_event("boxtalk", "getSubscriptions")
+                    root.update()
+                    self.assertTrue(gui.live_alert_frame.winfo_manager())
+                    self.assertIn("Activatie geaccepteerd", gui.live_alert_var.get())
+
                     gui._on_runtime_event("firmware_warning", "nxt|5.49.100")
                     root.update()
                     self.assertTrue(gui.live_alert_frame.winfo_manager())
                     self.assertIn("5.49.100", gui.live_alert_var.get())
-                    self.assertIn("4.9.x", gui.live_alert_var.get())
+                    self.assertIn("Even wachten", gui.live_alert_var.get())
                     self.assertTrue(gui.btn_alert_recovery.winfo_manager())
 
                     gui._schedule_payload_watchdog(delay_ms=10)
@@ -330,12 +344,53 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertIn("5.49.100", gui._live_checks["payload"].cget("text"))
                     self.assertIn("4.9.x", gui.live_alert_var.get())
                     self.assertIn("DIAGNOSE STAP 3B (4)", gui.log_box.get("1.0", "end-1c"))
+                    self.assertEqual(gui._step_badges["payload"].cget("bg"), "#fee2e2")
+
+                    # Opnieuw versturen van GetUpgrade reset eerdere payload-[!] foutstatus
+                    gui._on_runtime_event("upgrade_sent", "eneco-1")
+                    root.update()
+                    self.assertIn("[ ] 4. Payload opgehaald door Toon", gui._live_checks["payload"].cget("text"))
+                    self.assertEqual(gui._step_badges["payload"].cget("bg"), "#fef3c7")
+
                     gui._clear_live_alert()
                     self.assertFalse(gui.live_alert_frame.winfo_manager())
                     gui._cancel_payload_watchdog()
+
+                    # UniFi background-worker fout mag niet met NameError vastlopen (_unifi_busy moet False worden)
+                    seen_errs: list[str] = []
+                    with patch("toon_root.gui.messagebox.showerror"):
+                        gui._run_unifi_bg(
+                            "Test foutafhandeling...",
+                            lambda: (_ for _ in ()).throw(RuntimeError("boom-unifi")),
+                            lambda _: None,
+                            on_error=lambda exc: seen_errs.append(str(exc)),
+                        )
+                        deadline = time.monotonic() + 2.0
+                        while gui._unifi_busy and time.monotonic() < deadline:
+                            root.update()
+                            time.sleep(0.02)
+                        root.update()
+                    self.assertFalse(gui._unifi_busy)
+                    self.assertEqual(seen_errs, ["boom-unifi"])
+
                     gui.toon_runtime = None
                 finally:
                     gui._on_close()
+
+                # Firmware-classificatie voor <5.x, 5.x, 5.xx.100 en Toon 1 (qb2) vs Toon 2 (nxt)
+                lvl_49, msg_49, act_49 = build_payload_timeout_guidance("nxt", "4.9.25", False, "http://1.2.3.4:31080/payload.sh")
+                self.assertEqual(lvl_49, "warn")
+                self.assertNotIn("Voer dan eerst Toon 2 recovery", msg_49)
+                self.assertIn("fw", act_49)
+
+                lvl_qb_100, msg_qb_100, _ = build_payload_timeout_guidance("qb2", "5.49.100", True, "http://1.2.3.4:31080/payload.sh")
+                self.assertEqual(lvl_qb_100, "err")
+                self.assertIn("ToonRooter", msg_qb_100)
+                self.assertNotIn("Toon 2", msg_qb_100)
+
+                lvl_nxt_100, msg_nxt_100, _ = build_payload_timeout_guidance("nxt", "5.49.100", True, "http://1.2.3.4:31080/payload.sh")
+                self.assertEqual(lvl_nxt_100, "err")
+                self.assertIn("4.9.x", msg_nxt_100)
 
                 self.assertTrue((Path(tmpdir) / ".toon_root_settings.json").is_file())
                 self.assertTrue((Path(tmpdir) / ".toon_root_profiles.json").is_file())

@@ -248,7 +248,8 @@ def fetch_latest_extra_app(app_name: str, timeout: float = 15.0) -> tuple[bool, 
                     )
                 return True, meta, f"{app_name} v{tag} ({pub_date}) is actueel"
 
-            tar_resp = requests.get(tar_url, headers=headers, timeout=max(timeout, 25.0))
+            tar_timeout = timeout if timeout <= 5.0 else max(timeout, 25.0)
+            tar_resp = requests.get(tar_url, headers=headers, timeout=tar_timeout)
             tar_resp.raise_for_status()
             repacked = _repack_app_tarball(
                 tar_resp.content,
@@ -542,7 +543,7 @@ class ToonRootRuntime:
                     pass
 
         try:
-            resp = requests.get(f"{RESOURCE_UPSTREAM_BASE}/{asset_name}", timeout=15.0)
+            resp = requests.get(f"{RESOURCE_UPSTREAM_BASE}/{asset_name}", timeout=6.0)
             if resp.status_code == 200 and resp.content.startswith(b"PK"):
                 try:
                     CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -580,7 +581,7 @@ class ToonRootRuntime:
 
         if prefer_latest:
             if not already_checked:
-                ok, _meta, msg = fetch_latest_extra_app(app_name)
+                ok, _meta, msg = fetch_latest_extra_app(app_name, timeout=3.0)
                 self.log(msg if ok else f"[Fallback] {msg}")
             cached_meta = _read_cached_extra_app_meta(app_name, verify_archive=True)
             cached_tar = CACHE_DIR / f"{app_name}-latest.tar.gz"

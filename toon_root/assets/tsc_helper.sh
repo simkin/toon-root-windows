@@ -18,7 +18,7 @@ detect_arch() {
 
 ensure_ssh_firewall() {
     iptables -C INPUT -p tcp --dport 22 -j ACCEPT >/dev/null 2>&1 || \
-        iptables -I INPUT -p tcp -m tcp --dport 22 --tcp-flags SYN,RST,ACK SYN -j ACCEPT >/dev/null 2>&1
+        iptables -I INPUT -p tcp --dport 22 -j ACCEPT >/dev/null 2>&1
 }
 
 ensure_qb2_safety() {

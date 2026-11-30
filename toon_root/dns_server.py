@@ -29,6 +29,20 @@ def is_blocked_domain(qname: str) -> bool:
     return any(host == dom or host.endswith(f".{dom}") for dom in BLOCKED_DOMAINS)
 
 
+def is_self_loop_upstream(listen_ip: str, upstream_dns: str, target_ip: str = "") -> bool:
+    """Detecteer of doorsturen naar upstream_dns een DNS-lus naar deze server zelf oplevert."""
+    up = (upstream_dns or "").strip()
+    listen = (listen_ip or "").strip()
+    target = (target_ip or "").strip()
+    if not up:
+        return True
+    if up == listen:
+        return True
+    if listen == "0.0.0.0":
+        return up == "127.0.0.1" or (bool(target) and up == target)
+    return False
+
+
 @dataclass(frozen=True)
 class DnsQuery:
     """Geparste DNS-vraag uit een UDP-pakket."""
@@ -238,6 +252,11 @@ class LocalDNSServer:
         self.log("DNS-server gestopt.")
 
     def _forward_query(self, raw_data: bytes) -> bytes | None:
+        if is_self_loop_upstream(self.listen_ip, self.upstream_dns, self.target_ip):
+            self.log(
+                f"DNS upstream geblokkeerd ({self.upstream_dns}): zou naar deze DNS-server zelf doorsturen."
+            )
+            return None
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as fwd:
                 fwd.settimeout(self.upstream_timeout)

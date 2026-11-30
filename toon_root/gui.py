@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import queue
 import re
 import socket
 import struct
@@ -19,7 +20,7 @@ import webbrowser
 
 import requests
 
-from toon_root.dns_server import LocalDNSServer, parse_dns_query
+from toon_root.dns_server import LocalDNSServer, is_self_loop_upstream, parse_dns_query
 from toon_root.http_servers import (
     PAYLOAD_BASE_URL_TOKEN,
     ToonRootRuntime,
@@ -124,6 +125,79 @@ CREDITS_REPOS = [
     ("ToonSoftwareCollective/freetoon & ToonzDev/freetoon-lvgl (FreeToon — IerlandFan)", "https://github.com/ToonSoftwareCollective/freetoon"),
     ("ToonSoftwareCollective/ReToon & ReToon-images (Home Assistant wandpaneel-OS)", "https://github.com/ToonSoftwareCollective/ReToon"),
 ]
+
+
+def build_payload_timeout_guidance(
+    fw_arch: str,
+    fw_ver: str,
+    dpc_seen: bool,
+    payload_url: str,
+) -> tuple[str, str, tuple[str, ...]]:
+    """Bepaal (level, message, actions) wanneer Toon na GetUpgrade geen payload ophaalt."""
+    arch_norm = (fw_arch or "").strip().lower()
+    ver_norm = (fw_ver or "").strip()
+    fw_tag = " ".join(p for p in (arch_norm, ver_norm) if p)
+
+    major_ver: int | None = None
+    if ver_norm:
+        first_part = ver_norm.split(".", 1)[0]
+        if first_part.isdigit():
+            major_ver = int(first_part)
+
+    is_aws_100 = bool(ver_norm and re.match(r"^5\.\d+\.100$", ver_norm))
+    if is_aws_100:
+        if arch_norm == "qb2":
+            return (
+                "err",
+                f"Toon 1 draait op firmware {fw_tag} (AWS IoT-testgroep).\n"
+                "Op deze versie werkt de software-only methode via GetUpgrade meestal niet. "
+                "Controleer eerst firewall/WAN; blijft hij hangen, dan is voor Toon 1 op 5.xx.100 meestal ToonRooter nodig.",
+                ("fw", "router"),
+            )
+        return (
+            "err",
+            f"Toon draait op firmware {fw_tag} (AWS IoT-testgroep).\n"
+            "Op deze versie werkt deze root-methode niet. Zet de Toon eerst terug naar recovery-firmware 4.9.x:\n"
+            "• Houd de resetknop onderaan het scherm ingedrukt tijdens herstart -> tik op het scherm -> "
+            "BLIJF vasthouden tot na de melding 'over 3 seconden herstart'.",
+            ("recovery",),
+        )
+
+    if major_ver is not None and major_ver < 5:
+        return (
+            "warn",
+            f"Toon draait al op {fw_tag} (<5.x), maar haalt de payload op {payload_url} na 15s nog niet op.\n"
+            "• Dit ligt vrijwel zeker aan netwerk of firewall: klik op 'Windows Firewall Openzetten' en pauzeer eventuele aparte antivirus-firewalls.\n"
+            "• Zet Client/AP Isolation op de router uit en haal bij internet op de router tijdelijk WAN los (of blokkeer TCP/443 & 8883).",
+            ("fw", "router", "selftest"),
+        )
+
+    if (major_ver is not None and major_ver >= 5) or dpc_seen:
+        fw_desc = fw_tag if fw_tag else "nieuwere 5.x-firmware"
+        if arch_norm == "qb2":
+            return (
+                "warn",
+                f"GetUpgrade verstuurd naar Toon 1 ({fw_desc}), maar de Toon haalt de payload niet op.\n"
+                "• Klik op 'Windows Firewall Openzetten', zet Client/AP Isolation uit en haal tijdelijk WAN/internet van de router los.\n"
+                "• Op nieuwere gepatchte Toon 1-firmware (boven 5.0.x) werkt deze software-injectie soms niet meer (dan is ToonRooter nodig).",
+                ("fw", "router"),
+            )
+        return (
+            "warn",
+            f"GetUpgrade verstuurd naar {fw_desc}, maar de Toon haalt de payload niet op.\n"
+            "• Staat de Toon niet op recovery 4.9.x (bijv. door een automatische update na activatie)? "
+            "Voer dan eerst Toon 2 recovery naar 4.9.x uit (houd resetknop vast tot na 'over 3 seconden herstart').\n"
+            "• Zit hij wél op 5.0.x? Klik op 'Windows Firewall Openzetten' en haal tijdelijk WAN/internet van de router los.",
+            ("recovery", "fw", "router"),
+        )
+
+    return (
+        "warn",
+        f"GetUpgrade verstuurd, maar de Toon haalt de payload op {payload_url} na 15s nog niet op.\n"
+        "• Klik op 'Windows Firewall Openzetten' en schakel een eventuele aparte antivirus-firewall tijdelijk uit.\n"
+        "• Zet Client/AP Isolation op de router uit en haal bij internet op de router tijdelijk WAN los (of blokkeer TCP/443 & 8883).",
+        ("fw", "router", "recovery"),
+    )
 
 
 def run_local_self_test(
@@ -249,13 +323,17 @@ class ToonRootGUI:
             "dns": False,
             "sc": False,
             "activation": False,
+            "activation_done": False,
             "upgrade": False,
             "payload": False,
+            "payload_done": False,
         }
 
         self._step_badges: dict[str, tk.Label] = {}
         self._live_checks: dict[str, tk.Label] = {}
         self._step2b_widgets: list[tuple[tk.Widget, str]] = []
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._ui_pump_id: str | None = None
         self._settings_path = os.path.join(os.path.expanduser("~"), ".toon_root_settings.json")
         self.profile_store = SiteProfileStore()
 
@@ -269,6 +347,29 @@ class ToonRootGUI:
         self._on_router_mode_changed()
         self._run_preflight_checks()
         self._refresh_cleanup_status()
+        self._schedule_ui_pump()
+
+    def _schedule_ui_pump(self) -> None:
+        if self._is_closing:
+            return
+        try:
+            if self.root.winfo_exists():
+                self._ui_pump_id = self.root.after(25, self._drain_ui_queue)
+        except (tk.TclError, RuntimeError):
+            self._ui_pump_id = None
+
+    def _drain_ui_queue_once(self) -> None:
+        while not self._is_closing:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._run_if_alive(fn)
+
+    def _drain_ui_queue(self) -> None:
+        self._ui_pump_id = None
+        self._drain_ui_queue_once()
+        self._schedule_ui_pump()
 
     def _safe_ui(self, fn: Callable[[], None]) -> None:
         if self._is_closing:
@@ -276,9 +377,11 @@ class ToonRootGUI:
         if threading.current_thread() is threading.main_thread():
             self._run_if_alive(fn)
             return
+        self._ui_queue.put(fn)
         try:
-            self.root.after(0, lambda: self._run_if_alive(fn))
+            self.root.after(0, self._drain_ui_queue_once)
         except (tk.TclError, RuntimeError):
+            # Hoofdthread zit nog niet in mainloop; periodieke UI-pump pakt dit item op.
             pass
 
     def _run_if_alive(self, fn: Callable[[], None]) -> None:
@@ -1138,7 +1241,7 @@ class ToonRootGUI:
         )
         self.btn_alert_recovery = ttk.Button(
             self.live_alert_btn_row,
-            text="Open Recovery Stappen",
+            text="Activatie & Netwerk Hulp",
             command=self._show_activation_recovery_help,
         )
         self.btn_alert_router = ttk.Button(
@@ -1610,22 +1713,53 @@ class ToonRootGUI:
             messagebox.showinfo("Al Administrator", "Deze applicatie draait al met Administrator-rechten.")
             return
         script_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "toon_root_windows.py"))
-        try:
-            subprocess.Popen(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    f"Start-Process -FilePath '{sys.executable}' -ArgumentList '-B', '{script_path}' -Verb RunAs",
-                ],
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except OSError as exc:
-            messagebox.showerror("Herstart mislukt", f"Kon niet als Administrator herstarten: {exc}")
-            return
-        self._finalize_close()
+        exe_esc = sys.executable.replace("'", "''")
+        script_esc = script_path.replace("'", "''")
+        ps_cmd = (
+            f"Start-Process -FilePath '{exe_esc}' -ArgumentList '-B','{script_esc}' -Verb RunAs -PassThru | Out-Null"
+        )
+        self.set_status("Bevestig het Administrator-venster (UAC) om verhoogd opnieuw te starten...")
+
+        def _launch() -> None:
+            try:
+                proc = subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        ps_cmd,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except OSError as exc:
+                self._safe_ui(
+                    lambda e=exc: (
+                        self.set_status("Administrator-herstart mislukt."),
+                        messagebox.showerror("Herstart mislukt", f"Kon niet als Administrator herstarten: {e}"),
+                    )
+                )
+                return
+
+            if proc.returncode == 0:
+                self._safe_ui(self._finalize_close)
+            else:
+                err_txt = (proc.stderr or proc.stdout or "").strip()
+                self._safe_ui(
+                    lambda: (
+                        self._append_log(
+                            "Administrator-herstart geannuleerd of geweigerd door gebruiker."
+                            + (f" ({err_txt})" if err_txt else "")
+                        ),
+                        self.set_status("Administrator-herstart geannuleerd — app blijft actief."),
+                    )
+                )
+
+        threading.Thread(target=_launch, name="RelaunchAdminUAC", daemon=True).start()
 
     def _diagnose_port_53(self) -> None:
         owners = get_port_owners(53, "udp")
@@ -1747,11 +1881,22 @@ class ToonRootGUI:
         self._make_text_readonly_copyable(summary_box)
         summary_box.pack(fill="both", expand=True, padx=10, pady=(10, 4))
 
-    def _add_firewall_rules(self, *, ask_confirm: bool = True, refresh_after: bool = True) -> bool:
+    def _add_firewall_rules(
+        self,
+        *,
+        ask_confirm: bool = True,
+        refresh_after: bool = True,
+        on_complete: Callable[[bool], None] | None = None,
+    ) -> bool:
+        def _finish(ok_val: bool) -> bool:
+            if on_complete is not None:
+                on_complete(ok_val)
+            return ok_val
+
         if os.name != "nt":
             if ask_confirm:
                 messagebox.showinfo("Alleen Windows", "Windows Firewall-regels zijn alleen van toepassing op Windows.")
-            return True
+            return _finish(True)
         try:
             pl_port = parse_port(self.payload_port_var.get(), 1024, 65535)
         except ValueError:
@@ -1765,7 +1910,7 @@ class ToonRootGUI:
             + (f"• ToonRoot-Payload (TCP poort {pl_port})\n" if pl_port != 31080 else "")
             + "\nDoorgaan?",
         ):
-            return False
+            return _finish(False)
 
         netsh_cmds = (
             "netsh advfirewall firewall delete rule name=\"ToonRoot-DNS\" > $null 2>&1; "
@@ -1789,7 +1934,8 @@ class ToonRootGUI:
                     check=False,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                if proc.returncode == 0:
+                fw_ok_now, fw_issues_now = check_windows_firewall_rules(pl_port)
+                if proc.returncode == 0 and fw_ok_now:
                     ports_desc = "UDP/53, TCP/31080" if pl_port == 31080 else f"UDP/53, TCP/31080, TCP/{pl_port}"
                     self._append_log(f"Windows Firewall-regels toegevoegd ({ports_desc}).")
                     self.set_status("Windows Firewall-regels toegevoegd.")
@@ -1797,9 +1943,10 @@ class ToonRootGUI:
                         self._run_preflight_checks()
                     if ask_confirm:
                         messagebox.showinfo("Firewall OK", f"Inkomende Windows Firewall-regels toegevoegd ({ports_desc}).")
-                    return True
-                messagebox.showerror("Firewall-fout", proc.stderr or proc.stdout or "Onbekende fout")
-                return False
+                    return _finish(True)
+                err_detail = proc.stderr or proc.stdout or "; ".join(fw_issues_now) or "Onbekende fout"
+                messagebox.showerror("Firewall-fout", err_detail)
+                return _finish(False)
 
             def _run_uac_wait() -> None:
                 proc_uac = subprocess.run(
@@ -1816,15 +1963,26 @@ class ToonRootGUI:
                     check=False,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
+                fw_ok_after, fw_issues_after = check_windows_firewall_rules(pl_port)
+
                 def _after_uac() -> None:
-                    if proc_uac.returncode == 0:
+                    succeeded = proc_uac.returncode == 0 and fw_ok_after
+                    if succeeded:
                         self._append_log("Firewall-regels toegepast via Administrator-UAC.")
                         self.set_status("Firewall-regels toegevoegd via Administrator-prompt.")
+                    elif proc_uac.returncode == 0 and not fw_ok_after:
+                        self._append_log(
+                            "UAC bevestigd, maar netsh firewall-regels konden niet worden geverifieerd: "
+                            + ", ".join(fw_issues_after)
+                        )
+                        self.set_status("Firewall-regels onvolledig ondanks UAC — controleer logboek.")
                     else:
                         self._append_log("Administrator-UAC voor firewall geannuleerd of mislukt.")
                         self.set_status("Firewall-regels niet gewijzigd (UAC geannuleerd).")
                     if refresh_after:
                         self._run_preflight_checks(user_initiated=True)
+                    if on_complete is not None:
+                        on_complete(succeeded)
 
                 self._safe_ui(_after_uac)
 
@@ -1833,7 +1991,7 @@ class ToonRootGUI:
             return True
         except (OSError, subprocess.SubprocessError) as exc:
             messagebox.showerror("Firewall-fout", f"Kon firewall-regels niet instellen: {exc}")
-            return False
+            return _finish(False)
 
     def _sync_unifi_dns_to_laptop_ip(self, on_complete: Callable[[bool], None] | None = None) -> None:
         selected_ip = self.ip_var.get().strip()
@@ -2156,33 +2314,12 @@ class ToonRootGUI:
                         font=("Segoe UI", 10, "bold"),
                     )
                 self._set_step_state("payload", "error")
-                if fw_ver and re.match(r"^5\.\d+\.100$", fw_ver):
-                    alert_msg = (
-                        f"Toon draait op firmware {fw_tag} (AWS IoT-testgroep).\n"
-                        "Op deze versie werkt deze root-methode niet. Zet de Toon eerst terug naar recovery-firmware 4.9.x:\n"
-                        "• Houd de resetknop onderaan het scherm ingedrukt tijdens herstart -> tik op het scherm -> "
-                        "BLIJF vasthouden tot na de melding 'over 3 seconden herstart'."
-                    )
-                    alert_lvl = "err"
-                    alert_actions: tuple[str, ...] = ("recovery",)
-                elif fw_ver or rt.dpc_subscriptions_seen:
-                    fw_desc = fw_tag if fw_tag else "nieuwere 5.x-firmware"
-                    alert_msg = (
-                        f"GetUpgrade verstuurd naar {fw_desc}, maar de Toon haalt de payload niet op.\n"
-                        "• Staat de Toon niet op recovery 4.9.x (bijv. door een automatische update na activatie)? "
-                        "Voer dan eerst Toon 2 recovery naar 4.9.x uit (houd resetknop vast tot na 'over 3 seconden herstart').\n"
-                        "• Zit hij wél op 4.9.x/5.0.x? Klik op 'Windows Firewall Openzetten' en haal tijdelijk WAN/internet van de router los."
-                    )
-                    alert_lvl = "warn"
-                    alert_actions = ("recovery", "fw", "router")
-                else:
-                    alert_msg = (
-                        f"GetUpgrade verstuurd, maar de Toon haalt de payload op {payload_url} na 15s nog niet op.\n"
-                        "• Klik op 'Windows Firewall Openzetten' en schakel een eventuele aparte antivirus-firewall tijdelijk uit.\n"
-                        "• Zet Client/AP Isolation op de router uit en haal bij internet op de router tijdelijk WAN los (of blokkeer TCP/443 & 8883)."
-                    )
-                    alert_lvl = "warn"
-                    alert_actions = ("fw", "router", "recovery")
+                alert_lvl, alert_msg, alert_actions = build_payload_timeout_guidance(
+                    fw_arch,
+                    fw_ver,
+                    rt.dpc_subscriptions_seen,
+                    payload_url,
+                )
 
                 self._show_live_alert(alert_msg, level=alert_lvl, actions=alert_actions)
                 self.set_status(
@@ -2399,11 +2536,19 @@ class ToonRootGUI:
             self.btn_sync_vlan_dns.configure(state="normal" if (can_sync_vlan_dns and self._unifi_verified) else "disabled")
 
         # 4. Upstream DNS
-        if is_valid_ipv4(upstream_dns):
-            entries.append(("ok", f"[OK] Upstream DNS-server: {upstream_dns}\n"))
-        else:
+        if not is_valid_ipv4(upstream_dns):
             has_error = True
             entries.append(("err", f"[FOUT] Ongeldig Upstream DNS IPv4-adres: '{upstream_dns}'.\n"))
+        elif is_self_loop_upstream("0.0.0.0", upstream_dns, selected_ip):
+            has_error = True
+            entries.append(
+                (
+                    "err",
+                    f"[FOUT] Upstream DNS ({upstream_dns}) mag niet verwijzen naar 127.0.0.1 of je Laptop-IP (veroorzaakt DNS-lus).\n",
+                )
+            )
+        else:
+            entries.append(("ok", f"[OK] Upstream DNS-server: {upstream_dns}\n"))
 
         # 5. Poorten
         if self.dns_server and self.dns_server.is_running:
@@ -2787,24 +2932,30 @@ class ToonRootGUI:
                     "powershell",
                     "-NoExit",
                     "-Command",
-                    f"Write-Host 'Verbinden met Toon op {ip} (wachtwoord: toon)' -ForegroundColor Cyan; ssh -o StrictHostKeyChecking=no root@{ip}",
+                    f"Write-Host 'Verbinden met Toon op {ip} (wachtwoord: toon)' -ForegroundColor Cyan; ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL root@{ip}",
                 ]
             )
         except OSError as exc:
             messagebox.showerror("SSH fout", f"Kon PowerShell SSH-venster niet openen: {exc}")
 
     def _show_activation_recovery_help(self) -> None:
+        detected_arch = (self.toon_runtime.detected_arch if self.toon_runtime else "").strip().lower()
         dlg = tk.Toplevel(self.root)
-        dlg.title("Toon 1 & 2 Activatie / Recovery Stappen")
+        if detected_arch == "qb2":
+            dlg.title("Toon 1 (qb2) Activatie & Hulp")
+        elif detected_arch == "nxt":
+            dlg.title("Toon 2 (nxt) Activatie & Recovery Stappen")
+        else:
+            dlg.title("Toon 1 & 2 Activatie / Recovery Stappen")
         dlg.geometry("720x540")
         dlg.transient(self.root)
 
-        help_body = (
-            "1. Al-geactiveerde Toon (Toon 1 of Toon 2)\n"
+        common_top = (
+            "1. Al-geactiveerde Toon\n"
             "• Verbind Toon met de test-Wi-Fi (of herstart Toon via Instellingen -> Software -> Herstart).\n"
             "• Ga op de Toon naar: Menu -> Instellingen -> Software.\n"
             "• Komen er wél DNS-queries binnen op feed.hae.int maar géén verkeer op poort 31080?\n"
-            "  Blokkeer dan tijdelijk TCP/443 en TCP/8883 voor de Toon op je router totdat GetUpgrade is verstuurd.\n\n"
+            "  Haal tijdelijk internet/WAN van je router los of blokkeer TCP/443 en TCP/8883 voor de Toon.\n\n"
             "2. Niet-geactiveerde Toon (Activatiewizard / Installatie Wizard)\n"
             "• Verbind de Toon met het test-Wi-Fi en wacht tot de knop 'Activeren' actief wordt.\n"
             "• Tik op Activeren en vul een willekeurige 10-teken activatiecode in (bijv. 1234567890).\n"
@@ -2812,20 +2963,36 @@ class ToonRootGUI:
             "• Accepteer de lege instellingen.\n"
             "• Wacht 10 seconden en haal de stroom van de Toon (of herstart).\n"
             "• Na herstart: tik rechtsboven op 'Klaar' / 'Finish' (of kies Installeren -> Welkom -> Klaar / X).\n"
-            "• Ga daarna naar Instellingen -> Software om stap 3 (GetUpgrade + Payload) te starten.\n\n"
-            "3. Toon 2 op firmware 5.xx.100 (AWS IoT testgroep) reageert niet\n"
-            "• Voer de factory recovery terug naar firmware 4.9.x uit:\n"
+            "• Ga daarna naar Instellingen -> Software om het rooten te starten.\n\n"
+        )
+        toon1_section = (
+            "3. Specifiek voor Toon 1 (qb2)\n"
+            "• Wi-Fi: Toon 1 ondersteunt alleen 2.4 GHz (WPA2), géén 5 GHz.\n"
+            "• Zit jouw Toon 1 op firmware 5.xx.100 (AWS IoT-testgroep) en pakt hij GetUpgrade niet? "
+            "Dan is voor Toon 1 de klassieke ToonRooter-methode (serieel) nodig.\n\n"
+        )
+        toon2_section = (
+            "3. Specifiek voor Toon 2 (nxt) — Recovery naar 4.9.x\n"
+            "• Alleen als jouw Toon 2 op firmware 5.xx.100 (of een geblokkeerde 5.x-versie) zit:\n"
             "  1) Houd de resetknop onderaan het Toon 2-scherm ingedrukt terwijl je de Toon herstart.\n"
             "  2) Houd vast tot het recovery-scherm verschijnt, tik op het scherm om recovery te starten.\n"
             "  3) BLIJF de resetknop vasthouden tot de melding verschijnt dat Toon over 3 seconden herstart.\n"
-            "  4) Laat daarna pas los — de Toon staat nu op 4.9.x en kan met deze tool worden geactiveerd & geroot.\n\n"
-            "4. Blijft hangen op Stap 3B (4) / 'Service center niet bereikbaar'\n"
-            "• Zet Payload-poort (Tab 1) bij voorkeur op 31080 zodat geen extra poort (zoals 8081) open hoeft.\n"
-            "• Zit er internet op je (travel)router? Haal de WAN/internetkabel tijdelijk los of blokkeer TCP/443 en TCP/8883 voor de Toon tijdens activatie/rooten (OpenVPN neemt anders soms de verbinding over).\n"
-            "• Controleer Client/AP Isolation op het aparte Wi-Fi en test of http://<Laptop-IP>:<poort>/payload.sh opent op je telefoon op hetzelfde Wi-Fi.\n\n"
+            "  4) Laat daarna pas los — de Toon staat nu op 4.9.x en kan worden geactiveerd & geroot.\n\n"
+        )
+        common_bottom = (
+            "4. Blijft hangen bij ophalen payload / 'Service center niet bereikbaar'\n"
+            "• Gebruik op Tab 1 bij voorkeur Payload-poort 31080 (zelfde poort als Service Center).\n"
+            "• Haal bij internet op een (travel)router tijdelijk de WAN-kabel los of blokkeer TCP/443 en TCP/8883.\n"
+            "• Controleer Windows Firewall (Openbaar netwerk) en zet Client/AP Isolation op het Wi-Fi uit.\n\n"
             "5. Na het rooten (SSH)\n"
             "• Gebruikersnaam: root  |  Wachtwoord: toon\n"
         )
+        if detected_arch == "qb2":
+            help_body = common_top + toon1_section + common_bottom
+        elif detected_arch == "nxt":
+            help_body = common_top + toon2_section + common_bottom
+        else:
+            help_body = common_top + toon1_section + toon2_section + common_bottom
 
         btns = ttk.Frame(dlg, padding=(10, 6, 10, 10))
         btns.pack(fill="x", side="bottom")
@@ -2936,9 +3103,9 @@ class ToonRootGUI:
             try:
                 result = worker_fn()
             except Exception as exc:
-                self._safe_ui(lambda: self._finish_unifi_error(exc, on_error))
+                self._safe_ui(lambda err=exc: self._finish_unifi_error(err, on_error))
                 return
-            self._safe_ui(lambda: self._finish_unifi_success(result, on_success))
+            self._safe_ui(lambda res=result: self._finish_unifi_success(res, on_success))
 
         threading.Thread(target=_runner, name="UniFiAPIWorker", daemon=True).start()
 
@@ -3581,7 +3748,7 @@ class ToonRootGUI:
                     f"2. Service Center actief — token aangevraagd door {detail}",
                 )
                 self._set_step_state("toon_contact", "active")
-                if not self._stage_state["upgrade"]:
+                if not self._stage_state["upgrade"] and not self._stage_state["activation_done"]:
                     self._clear_live_alert()
                     self._schedule_stage_watchdog("upgrade", delay_ms=15000)
             elif event_name in ("activation_info", "register_quby", "boxtalk"):
@@ -3595,6 +3762,7 @@ class ToonRootGUI:
                 )
                 self._set_step_state("toon_contact", "active")
                 if event_name == "register_quby" and not self._stage_state["upgrade"]:
+                    self._stage_state["activation_done"] = True
                     self._show_live_alert(
                         "Activatie geaccepteerd! Rond nu op de Toon af:\n"
                         "1) Accepteer lege instellingen -> wacht 10 sec -> herstart Toon (stroom eraf/erop).\n"
@@ -3603,7 +3771,7 @@ class ToonRootGUI:
                         actions=("recovery",),
                     )
                     self._cancel_payload_watchdog()
-                elif not self._stage_state["upgrade"]:
+                elif not self._stage_state["upgrade"] and not self._stage_state["activation_done"]:
                     self._clear_live_alert()
                     self._schedule_stage_watchdog("upgrade", delay_ms=15000)
             elif event_name == "upgrade_sent":
@@ -3619,21 +3787,22 @@ class ToonRootGUI:
                     f"3. GetUpgrade injectie verstuurd ({detail}{fw_label})",
                 )
                 self._set_step_state("toon_contact", "done")
+                if not self._stage_state["payload"]:
+                    self._set_live_check("payload", False, "4. Payload opgehaald door Toon")
+                    self._set_step_state("payload", "active")
                 self._clear_live_alert()
                 self._schedule_payload_watchdog()
             elif event_name == "firmware_warning":
                 arch_v, _, ver_v = detail.partition("|")
                 fw_desc = f"{arch_v} {ver_v}".strip() if arch_v else detail
                 self._show_live_alert(
-                    f"Toon meldt firmware {fw_desc} (AWS IoT-testgroep).\n"
-                    "Op deze versie werkt de software-injectie meestal niet. Rond eerst Toon 2 recovery naar 4.9.x volledig af:\n"
-                    "• Houd de resetknop onderaan het scherm ingedrukt tijdens herstart -> tik op het scherm -> "
-                    "BLIJF vasthouden tot na de melding 'over 3 seconden herstart'.",
-                    level="err",
-                    actions=("recovery",),
+                    f"GetUpgrade verstuurd (gedetecteerde firmware: {fw_desc}). "
+                    "Even wachten of de Toon de payload alsnog ophaalt (op 5.xx.100 kan hiervoor recovery nodig zijn).",
+                    level="info",
+                    actions=("recovery",) if arch_v.lower() != "qb2" else (),
                 )
                 self.set_status(
-                    f"Waarschuwing: firmware {fw_desc} gedetecteerd — voer eerst volledige recovery naar 4.9.x uit."
+                    f"GetUpgrade verstuurd ({fw_desc}) — wacht tot Toon payload ophaalt..."
                 )
             elif event_name == "payload_delivered":
                 self._stage_state["payload"] = True
@@ -3651,7 +3820,9 @@ class ToonRootGUI:
                 self._set_step_state("payload", "done")
                 self._start_toon_log_polling(detail)
             elif event_name == "asset_delivered":
-                self._set_step_state("payload", "active")
+                if not self._stage_state["payload_done"]:
+                    self._set_step_state("payload", "active")
+                self.set_status(f"Toon haalt bestand op: {detail}")
 
         self._safe_ui(_update)
 
@@ -3688,6 +3859,8 @@ class ToonRootGUI:
                         joined = resp.text
                         if "Finished fixing files" in joined or "### Reached End Of Job ###" in joined:
                             def _done_ui() -> None:
+                                self._stage_state["payload_done"] = True
+                                self._set_step_state("payload", "done")
                                 self._set_live_check(
                                     "toon_log",
                                     True,
@@ -3725,6 +3898,8 @@ class ToonRootGUI:
                     f"Polling van {url} gestopt zonder eindmarkering (Toon is mogelijk al herstart). Controleer met 'Open SSH' op {toon_ip}."
                 )
                 def _timeout_poll_ui() -> None:
+                    self._stage_state["payload_done"] = True
+                    self._set_step_state("payload", "done")
                     self._show_live_alert(
                         f"Toon ({toon_ip}) is vermoedelijk al herstart na uitvoeren van het script. "
                         "Klik op 'Open SSH' hieronder om te controleren of SSH (wachtwoord: toon) werkt.",
@@ -3779,6 +3954,13 @@ class ToonRootGUI:
             return
         if not is_valid_ipv4(upstream_dns):
             messagebox.showerror("Ongeldige DNS", "Upstream DNS moet een geldig IPv4-adres zijn (bijv. 1.1.1.1).")
+            self.notebook.select(0)
+            return
+        if is_self_loop_upstream("0.0.0.0", upstream_dns, laptop_ip):
+            messagebox.showerror(
+                "Ongeldige Upstream DNS",
+                f"Upstream DNS ({upstream_dns}) mag niet verwijzen naar 127.0.0.1 of het geselecteerde Laptop-IP ({laptop_ip}), omdat dit een DNS-lus veroorzaakt.\n\nGebruik bijv. 1.1.1.1 of 8.8.8.8.",
+            )
             self.notebook.select(0)
             return
         try:
@@ -3850,6 +4032,53 @@ class ToonRootGUI:
             )
             return
 
+        def _finish_start() -> None:
+            if self.prefer_latest_extra_var.get() and not self._extra_apps_checked_online:
+                self._refresh_extra_app_versions_async(force=False)
+
+            self._reset_live_checks()
+
+            self.dns_server = LocalDNSServer(
+                listen_ip=dns_bind_ip,
+                target_ip=laptop_ip,
+                upstream_dns=upstream_dns,
+                log_fn=self._append_log,
+                on_toon_ip_fn=self._on_dns_toon_ip,
+            )
+            self.toon_runtime = ToonRootRuntime(
+                laptop_ip=laptop_ip,
+                payload_port=payload_port,
+                payload_cmd=payload_cmd,
+                log_fn=self._append_log,
+                status_fn=self.set_status,
+                on_event_fn=self._on_runtime_event,
+                listen_ip=sc_bind_ip,
+                payload_listen_ip=pl_bind_ip,
+                prefer_latest_extra_apps=bool(self.prefer_latest_extra_var.get()),
+            )
+
+            try:
+                self.dns_server.start()
+                self.toon_runtime.start()
+            except Exception as exc:
+                self.stop_services()
+                self._run_preflight_checks()
+                messagebox.showerror(
+                    "Startfout",
+                    f"Kon servers niet starten:\n{exc}\n\nTip: Start via start_toon_root.bat (als Administrator) als UDP/53 wordt geweigerd.",
+                )
+                return
+
+            self.btn_start.configure(state="disabled")
+            self.btn_stop.configure(state="normal")
+            self.btn_selftest.configure(state="normal")
+            self._set_step_state("servers", "done")
+            self._schedule_stage_watchdog("dns", delay_ms=25000)
+            self.set_status(
+                f"Actief op {laptop_ip} (DNS :53, Service Center :31080, Payload :{payload_port}) — verbind Toon met test-Wi-Fi."
+            )
+            self._run_preflight_checks()
+
         if os.name == "nt":
             fw_ok, fw_issues = check_windows_firewall_rules(payload_port)
             if not fw_ok:
@@ -3866,50 +4095,30 @@ class ToonRootGUI:
                     "Nu automatisch toevoegen voordat de servers starten?",
                 )
                 if add_fw:
-                    self._add_firewall_rules(ask_confirm=False, refresh_after=False)
+                    self.btn_start.configure(state="disabled")
 
-        self._reset_live_checks()
+                    def _on_fw_ready(fw_applied: bool) -> None:
+                        if self._is_closing:
+                            return
+                        if fw_applied:
+                            _finish_start()
+                            return
+                        self.btn_start.configure(state="normal")
+                        if messagebox.askyesno(
+                            "Firewall niet bijgewerkt",
+                            "De Windows Firewall-regels zijn nog niet volledig toegevoegd.\n\n"
+                            "Toch doorgaan met het starten van de servers?",
+                        ):
+                            _finish_start()
 
-        self.dns_server = LocalDNSServer(
-            listen_ip=dns_bind_ip,
-            target_ip=laptop_ip,
-            upstream_dns=upstream_dns,
-            log_fn=self._append_log,
-            on_toon_ip_fn=self._on_dns_toon_ip,
-        )
-        self.toon_runtime = ToonRootRuntime(
-            laptop_ip=laptop_ip,
-            payload_port=payload_port,
-            payload_cmd=payload_cmd,
-            log_fn=self._append_log,
-            status_fn=self.set_status,
-            on_event_fn=self._on_runtime_event,
-            listen_ip=sc_bind_ip,
-            payload_listen_ip=pl_bind_ip,
-            prefer_latest_extra_apps=bool(self.prefer_latest_extra_var.get()),
-        )
+                    self._add_firewall_rules(
+                        ask_confirm=False,
+                        refresh_after=False,
+                        on_complete=_on_fw_ready,
+                    )
+                    return
 
-        try:
-            self.dns_server.start()
-            self.toon_runtime.start()
-        except Exception as exc:
-            self.stop_services()
-            self._run_preflight_checks()
-            messagebox.showerror(
-                "Startfout",
-                f"Kon servers niet starten:\n{exc}\n\nTip: Start via start_toon_root.bat (als Administrator) als UDP/53 wordt geweigerd.",
-            )
-            return
-
-        self.btn_start.configure(state="disabled")
-        self.btn_stop.configure(state="normal")
-        self.btn_selftest.configure(state="normal")
-        self._set_step_state("servers", "done")
-        self._schedule_stage_watchdog("dns", delay_ms=25000)
-        self.set_status(
-            f"Actief op {laptop_ip} (DNS :53, Service Center :31080, Payload :{payload_port}) — verbind Toon met test-Wi-Fi."
-        )
-        self._run_preflight_checks()
+        _finish_start()
 
     def _run_selftest(self) -> None:
         if self._selftest_busy or not self.dns_server or not self.toon_runtime:
@@ -4208,6 +4417,12 @@ class ToonRootGUI:
 
     def _finalize_close(self) -> None:
         self._is_closing = True
+        if self._ui_pump_id is not None:
+            try:
+                self.root.after_cancel(self._ui_pump_id)
+            except (tk.TclError, RuntimeError):
+                pass
+            self._ui_pump_id = None
         self._save_settings()
         self.stop_services()
         if self.root.winfo_exists():
