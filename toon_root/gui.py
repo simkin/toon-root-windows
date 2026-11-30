@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -1101,28 +1102,44 @@ class ToonRootGUI:
             lbl.pack(fill="x", pady=0)
             self._live_checks[key] = lbl
 
-        ssh_row = ttk.Frame(live_box, style="Card.TFrame")
-        ssh_row.pack(fill="x", pady=(4, 0))
+        self.live_alert_var = tk.StringVar(value="")
+        self.live_alert_label = tk.Label(
+            live_box,
+            textvariable=self.live_alert_var,
+            anchor="w",
+            justify="left",
+            wraplength=980,
+            bg="#fef3c7",
+            fg="#92400e",
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=5,
+            highlightthickness=1,
+            highlightbackground="#f59e0b",
+        )
+
+        self.ssh_row = ttk.Frame(live_box, style="Card.TFrame")
+        self.ssh_row.pack(fill="x", pady=(4, 0))
         self.toon_ssh_var = tk.StringVar(value="Toon IP / SSH: wacht op Toon-contact...")
-        ttk.Label(ssh_row, textvariable=self.toon_ssh_var, style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(
+        ttk.Label(self.ssh_row, textvariable=self.toon_ssh_var, style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(
             side="left", fill="x", expand=True
         )
         self.btn_copy_ssh = ttk.Button(
-            ssh_row,
+            self.ssh_row,
             text="Kopieer SSH",
             command=self._copy_ssh_command,
             state="disabled",
         )
         self.btn_copy_ssh.pack(side="right", padx=(6, 0))
         self.btn_open_ssh = ttk.Button(
-            ssh_row,
+            self.ssh_row,
             text="Open SSH",
             command=self._open_ssh_terminal,
             state="disabled",
         )
         self.btn_open_ssh.pack(side="right", padx=(6, 0))
         ttk.Button(
-            ssh_row,
+            self.ssh_row,
             text="Activatie & Recovery Hulp",
             command=self._show_activation_recovery_help,
         ).pack(side="right")
@@ -1990,6 +2007,24 @@ class ToonRootGUI:
                 pass
             self._payload_watchdog_id = None
 
+    def _show_live_alert(self, message: str, *, level: str = "warn") -> None:
+        if level == "err":
+            self.live_alert_label.configure(
+                bg="#fee2e2", fg="#991b1b", highlightbackground="#dc2626"
+            )
+        else:
+            self.live_alert_label.configure(
+                bg="#fef3c7", fg="#92400e", highlightbackground="#f59e0b"
+            )
+        self.live_alert_var.set(message)
+        if not self.live_alert_label.winfo_manager():
+            self.live_alert_label.pack(fill="x", pady=(4, 2), before=self.ssh_row)
+
+    def _clear_live_alert(self) -> None:
+        self.live_alert_var.set("")
+        if self.live_alert_label.winfo_manager():
+            self.live_alert_label.pack_forget()
+
     def _schedule_payload_watchdog(self, delay_ms: int = 15000) -> None:
         self._cancel_payload_watchdog()
         if self._is_closing:
@@ -2002,24 +2037,53 @@ class ToonRootGUI:
                 return
             pl_port = rt.bound_payload_port or rt.payload_port
             payload_url = f"http://{rt.laptop_ip}:{pl_port}/payload.sh"
+            fw_ver = rt.detected_ver or ""
+            fw_arch = rt.detected_arch or ""
+            fw_tag = f"{fw_arch} {fw_ver}".strip()
             lbl = self._live_checks.get("payload")
             if lbl is not None:
                 lbl.configure(
                     text=(
                         f"[!] 4. Wacht al >15s op payload ({payload_url}) — "
-                        "controleer firewall/travelrouter/TCP 443 (zie Live Logs)"
+                        + (f"gedetecteerde firmware: {fw_tag}" if fw_tag else "controleer firewall/router")
                     ),
                     fg="#b45309",
                     font=("Segoe UI", 10, "bold"),
                 )
             self._set_step_state("payload", "error")
+            if fw_ver and re.match(r"^5\.\d+\.100$", fw_ver):
+                alert_msg = (
+                    f"LET OP: Toon draait op firmware {fw_tag} (AWS IoT-testgroep).\n"
+                    "Op deze versie werkt de GetUpgrade-injectie niet. Voer eerst volledige Toon 2 recovery naar 4.9.x uit "
+                    "(resetknop onderaan vasthouden tot na de melding dat hij over 3 seconden herstart)."
+                )
+                alert_lvl = "err"
+            elif fw_ver or rt.dpc_subscriptions_seen:
+                fw_desc = fw_tag if fw_tag else "nieuwere 5.x-firmware (/dpc/subscriptions gedetecteerd)"
+                alert_msg = (
+                    f"LET OP: GetUpgrade verstuurd (firmware: {fw_desc}), maar Toon haalt geen payload op.\n"
+                    "• Controleer of Toon na recovery/activatie niet opnieuw is geüpdatet (voer zo nodig recovery naar 4.9.x uit en houd resetknop vast tot 'over 3 seconden herstart').\n"
+                    f"• Controleer firewall / router-isolatie en test {payload_url} (mét /payload.sh) vanaf een telefoon op hetzelfde Wi-Fi."
+                )
+                alert_lvl = "warn"
+            else:
+                alert_msg = (
+                    f"LET OP: GetUpgrade verstuurd, maar Toon haalt {payload_url} na 15s nog niet op.\n"
+                    "• Controleer Windows Firewall (Openbaar netwerk), antivirus en Client/AP Isolation op de router.\n"
+                    "• Haal bij internet op de (travel)router tijdelijk WAN los of blokkeer TCP/443 & TCP/8883."
+                )
+                alert_lvl = "warn"
+
+            self._show_live_alert(alert_msg, level=alert_lvl)
             self.set_status(
-                f"GetUpgrade verstuurd, maar Toon haalt {payload_url} nog niet op — controleer firewall/router (zie Live Logs)."
+                f"GetUpgrade verstuurd ({fw_tag or 'onbekende fw'}), maar Toon haalt {payload_url} niet op — zie melding in Stap 3B."
             )
             self._append_log(
-                "DIAGNOSE STAP 3B (4): GetUpgrade is naar de Toon gestuurd, maar er kwam binnen 15s geen payload-verzoek binnen.\n"
+                "DIAGNOSE STAP 3B (4): GetUpgrade is naar de Toon gestuurd"
+                + (f" (firmware={fw_tag})" if fw_tag else "")
+                + ", maar er kwam binnen 15s geen payload-verzoek binnen.\n"
                 f"  1) Test op een telefoon op HETZELFDE Wi-Fi als de Toon of {payload_url} het script toont (let op: mét /payload.sh; zonder pad geeft :31080 namelijk '{{}}').\n"
-                "  2) Controleer in de GetUpgrade-regel hierboven wat 'ver=' meldt: staat de Toon nog op 5.xx.100 of nieuwere stock-firmware i.p.v. recovery 4.9.x, voer dan eerst factory recovery uit.\n"
+                "  2) Controleer gedetecteerde firmware: staat de Toon op 5.xx.100 of nieuwere stock-firmware i.p.v. recovery 4.9.x, rond dan eerst factory recovery naar 4.9.x volledig af.\n"
                 "  3) Controleer Windows Firewall (nieuw Wi-Fi staat vaak op 'Openbaar netwerk') of een antivirus-firewall, en Client/AP Isolation op de router.\n"
                 "  4) Heeft de router internet? Haal de WAN-kabel tijdelijk los of blokkeer TCP/443 en TCP/8883 voor de Toon tijdens activatie/rooten."
             )
@@ -2029,6 +2093,7 @@ class ToonRootGUI:
     def _reset_live_checks(self) -> None:
         self._cancel_payload_watchdog()
         self._stop_toon_log_polling()
+        self._clear_live_alert()
         self._detected_toon_ip = ""
         self._set_live_check("dns", False, "1. DNS-verzoek feed.hae.int ontvangen (wacht op Toon...)")
         self._set_live_check("service_center", False, "2. Service Center contact (:31080 token / Boxtalk)")
@@ -3412,15 +3477,32 @@ class ToonRootGUI:
                 )
                 self._set_step_state("toon_contact", "active")
             elif event_name == "upgrade_sent":
+                rt = self.toon_runtime
+                fw_label = ""
+                if rt is not None and (rt.detected_arch or rt.detected_ver):
+                    fw_label = f", {' '.join(p for p in (rt.detected_arch, rt.detected_ver) if p)}"
                 self._set_live_check(
                     "upgrade",
                     True,
-                    f"3. GetUpgrade injectie verstuurd ({detail})",
+                    f"3. GetUpgrade injectie verstuurd ({detail}{fw_label})",
                 )
                 self._set_step_state("toon_contact", "done")
                 self._schedule_payload_watchdog()
+            elif event_name == "firmware_warning":
+                arch_v, _, ver_v = detail.partition("|")
+                fw_desc = f"{arch_v} {ver_v}".strip() if arch_v else detail
+                self._show_live_alert(
+                    f"LET OP: Toon meldt firmware {fw_desc} (AWS IoT-testgroep). "
+                    "Hierop werkt de GetUpgrade-injectie meestal niet: rond eerst Toon 2 recovery naar 4.9.x volledig af "
+                    "(houd resetknop onderaan ingedrukt tot na de melding 'over 3 seconden herstart').",
+                    level="err",
+                )
+                self.set_status(
+                    f"Waarschuwing: firmware {fw_desc} gedetecteerd — voer eerst volledige recovery naar 4.9.x uit."
+                )
             elif event_name == "payload_delivered":
                 self._cancel_payload_watchdog()
+                self._clear_live_alert()
                 self._detected_toon_ip = detail
                 self._set_live_check(
                     "payload",
