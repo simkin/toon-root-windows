@@ -327,9 +327,17 @@ class ToonRootRuntime:
             self.prefer_latest_extra_apps = bool(prefer)
 
     @property
+    def _shares_sc_port(self) -> bool:
+        return self.payload_port > 0 and self.payload_port == self.service_center_port
+
+    @property
     def is_running(self) -> bool:
         with self._lock:
-            return self._sc_server is not None and self._pl_server is not None
+            if self._sc_server is None:
+                return False
+            if self._shares_sc_port:
+                return True
+            return self._pl_server is not None
 
     def update_payload_cmd(self, payload_cmd: str) -> None:
         """Werk het payload-script live bij terwijl de server draait."""
@@ -359,7 +367,11 @@ class ToonRootRuntime:
     @property
     def bound_payload_port(self) -> int | None:
         with self._lock:
-            return self._pl_server.server_port if self._pl_server else None
+            if self._pl_server is not None:
+                return self._pl_server.server_port
+            if self._shares_sc_port and self._sc_server is not None:
+                return self._sc_server.server_port
+            return None
 
     def _emit_event(self, event_name: str, detail: str = "") -> None:
         if self.on_event is not None:
@@ -460,7 +472,12 @@ class ToonRootRuntime:
         """Normaliseer regeleindes naar Unix LF en vul de actieve payload-URL in."""
         with self._lock:
             raw_cmd = self.payload_cmd
-            port_used = self._pl_server.server_port if self._pl_server else self.payload_port
+            if self._pl_server is not None:
+                port_used = self._pl_server.server_port
+            elif self._shares_sc_port and self._sc_server is not None:
+                port_used = self._sc_server.server_port
+            else:
+                port_used = self.payload_port
             host = self.laptop_ip
         base_url = f"http://{host}:{port_used}"
         normalized = raw_cmd.replace("\r\n", "\n").replace("\r", "\n").rstrip()
@@ -638,6 +655,29 @@ class ToonRootRuntime:
 
         runtime = self
 
+        def _serve_payload_get(handler: BaseHTTPRequestHandler) -> None:
+            is_selftest = handler.headers.get("X-Toon-SelfTest") == "1"
+            code, ctype, data, asset_name = runtime.build_payload_response(handler.path)
+            try:
+                handler.send_response(code)
+                handler.send_header("Content-Type", ctype)
+                handler.send_header("Content-Length", str(len(data)))
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                handler.wfile.write(data)
+                handler.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                runtime.log(f"PAYLOAD verzendfout naar {handler.client_address[0]}: {exc}")
+                return
+
+            runtime.record_payload_delivery(
+                handler.path,
+                handler.client_address[0],
+                asset_name,
+                code,
+                is_selftest=is_selftest,
+            )
+
         class ServiceCenterHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
@@ -677,6 +717,10 @@ class ToonRootRuntime:
                     pass
 
             def do_GET(self):
+                clean_path = (self.path or "/").split("?", 1)[0]
+                if clean_path == "/payload.sh" or clean_path.startswith("/assets/"):
+                    _serve_payload_get(self)
+                    return
                 is_selftest = self.headers.get("X-Toon-SelfTest") == "1"
                 code, ctype, data = runtime.dispatch_service_center(
                     "GET", self.path, "", self.client_address[0], is_selftest=is_selftest
@@ -721,37 +765,19 @@ class ToonRootRuntime:
                 self.connection.settimeout(10.0)
 
             def do_GET(self):
-                is_selftest = self.headers.get("X-Toon-SelfTest") == "1"
-                code, ctype, data, asset_name = runtime.build_payload_response(self.path)
-                try:
-                    self.send_response(code)
-                    self.send_header("Content-Type", ctype)
-                    self.send_header("Content-Length", str(len(data)))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.wfile.write(data)
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-                    runtime.log(f"PAYLOAD verzendfout naar {self.client_address[0]}: {exc}")
-                    return
+                _serve_payload_get(self)
 
-                runtime.record_payload_delivery(
-                    self.path,
-                    self.client_address[0],
-                    asset_name,
-                    code,
-                    is_selftest=is_selftest,
-                )
-
+        shared_payload_port = self._shares_sc_port
         sc_server: ThreadingHTTPServer | None = None
         pl_server: ThreadingHTTPServer | None = None
         try:
             sc_server = _ReusableDaemonHTTPServer(
                 (self.listen_ip, self.service_center_port), ServiceCenterHandler
             )
-            pl_server = _ReusableDaemonHTTPServer(
-                (self.payload_listen_ip, self.payload_port), PayloadHandler
-            )
+            if not shared_payload_port:
+                pl_server = _ReusableDaemonHTTPServer(
+                    (self.payload_listen_ip, self.payload_port), PayloadHandler
+                )
         except OSError:
             if sc_server is not None:
                 try:
@@ -768,8 +794,12 @@ class ToonRootRuntime:
         sc_thread = threading.Thread(
             target=sc_server.serve_forever, name="ToonServiceCenterHTTP", daemon=True
         )
-        pl_thread = threading.Thread(
-            target=pl_server.serve_forever, name="ToonPayloadHTTP", daemon=True
+        pl_thread = (
+            threading.Thread(
+                target=pl_server.serve_forever, name="ToonPayloadHTTP", daemon=True
+            )
+            if pl_server is not None
+            else None
         )
 
         with self._lock:
@@ -779,9 +809,14 @@ class ToonRootRuntime:
             self._pl_thread = pl_thread
 
         sc_thread.start()
-        pl_thread.start()
-        self.log(f"Fake Service Center actief op {self.listen_ip}:{sc_server.server_port}")
-        self.log(f"Payload-server actief op {self.payload_listen_ip}:{pl_server.server_port}")
+        if pl_thread is not None and pl_server is not None:
+            pl_thread.start()
+            self.log(f"Fake Service Center actief op {self.listen_ip}:{sc_server.server_port}")
+            self.log(f"Payload-server actief op {self.payload_listen_ip}:{pl_server.server_port}")
+        else:
+            self.log(
+                f"Fake Service Center + Payload-server actief op {self.listen_ip}:{sc_server.server_port}"
+            )
 
     def stop(self) -> None:
         with self._lock:

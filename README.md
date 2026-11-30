@@ -82,8 +82,10 @@ Kies bovenaan één van de twee opties:
 
 - **Toon 2 op firmware `5.xx.100` reageert niet (AWS IoT-groep):**
   Zet de Toon 2 eerst terug naar de ingebouwde recovery-firmware (`4.9.x`): houd de resetknop onderaan het scherm ingedrukt tijdens het opstarten, tik zodra het recovery-scherm verschijnt op het scherm, en blijf de resetknop vasthouden tot de melding komt dat de Toon over 3 seconden opnieuw opstart.
-- **Wel DNS-verzoek (`feed.hae.int`), geen verkeer op poort `31080`:**
-  Een al eerder geactiveerde Toon probeert soms eerst zijn OpenVPN/IoT-verbinding op te zetten. Blokkeer tijdelijk uitgaand verkeer naar `TCP/443` en `TCP/8883` voor de Toon op je router tot `GetUpgrade` is verstuurd (haal die blokkade daarna weer weg als je online UI-mods gebruikt).
+- **Wel DNS-verzoek (`feed.hae.int`) / `GetUpgrade`, maar Toon haalt payload niet op of meldt *Service center niet bereikbaar*:**
+  - Gebruik als Payload-poort op Tab 1 standaard `31080` (zelfde poort als Service Center — voorkomt extra firewall- of travelrouter-blokkades).
+  - Zit er internet op je (travel)router? Haal de internet-/WAN-verbinding tijdelijk los of blokkeer `TCP/443` en `TCP/8883` voor de Toon op je router tot de payload is opgehaald (zodat OpenVPN/IoT niet tussendoor overneemt).
+  - Controleer of laptop en Toon in hetzelfde subnet zitten zonder *Client/AP Isolation* en test desnoods `http://<Laptop-IP>:31080/payload.sh` in de browser van een telefoon op hetzelfde Wi-Fi.
 - **Poort 53 (`UDP/53`) al in gebruik op Windows:**
   Vaak komt dat door *Internet Connection Sharing* (`SharedAccess`), WSL2/Hyper-V of een lokale DNS-tool (AdGuard, Tailscale). De app probeert automatisch specifiek op je gekozen laptop-IP te binden in plaats van `0.0.0.0:53`; lukt dat nog steeds niet, gebruik dan **DNS & Poort Hulp** op Tab 1.
 - **Toon kan de laptop niet bereiken:**
@@ -96,7 +98,7 @@ Kies bovenaan één van de twee opties:
 Alle benodigde root-scripts in deze repo zijn herschreven in POSIX `sh` voor BusyBox op de Toon (op basis van de community-documentatie):
 
 - [toon_root/dns_server.py](toon_root/dns_server.py) — kleine pure-Python UDP DNS-server (`feed.hae.int` → laptop-IP, AWS IoT → `0.0.0.0`, rest doorgestuurd).
-- [toon_root/http_servers.py](toon_root/http_servers.py) — fake Service Center (`31080`) + Payload/Asset-webserver (`8081` of automatisch een vrije TCP-poort). Zorgt ook voor Unix LF-regeleindes en transparante caching van `resources-<arch>-<versie>.zip` in `%USERPROFILE%\.toon_root_cache`.
+- [toon_root/http_servers.py](toon_root/http_servers.py) — fake Service Center (`31080`) + Payload/Asset-webserver (standaard gedeeld op `31080` of naar keuze een aparte TCP-poort). Zorgt ook voor Unix LF-regeleindes en transparante caching van `resources-<arch>-<versie>.zip` in `%USERPROFILE%\.toon_root_cache`.
 - [toon_root/assets/toon_apply_root.sh](toon_root/assets/toon_apply_root.sh) — installeert vanaf je eigen laptop-server `dropbear` (voor Toon 1 `qb2` of Toon 2 `nxt`), zet wachtwoord `toon`, schakelt Quby-VPN en telemetrie uit, werkt `/etc/chrony.conf`, `/etc/hosts`, CA-certificaten en ToonStore bij, en installeert de helperdaemon.
 - [toon_root/assets/tsc_helper.sh](toon_root/assets/tsc_helper.sh) — beknopte `/usr/bin/tsc`-daemon voor `/tmp/tsc.command` (ToonStore installatie/verwijdering, Toon 2 sensoren naar `/qmf/www/tsc/sensors`, SSH-firewallbewaking).
 - De overige binaire/statische assets in [toon_root/assets/](toon_root/assets/) zijn de twee `dropbear_*.ipk`-pakketten, `toonstore.tar.gz` (`5.2.3`), `freetoon.tar.gz` (`1.0.9`), `retoon.tar.gz` (`1.0.18`) en `cacert.pem`.

@@ -331,6 +331,94 @@ class HttpServersTests(unittest.TestCase):
             self.assertIsNone(runtime_conflict.bound_sc_port)
             self.assertIsNone(runtime_conflict.bound_payload_port)
 
+    def test_service_center_port_also_serves_payload_and_supports_shared_port(self):
+        events: list[tuple[str, str]] = []
+
+        def _invoke_handler_get(handler_cls, path: str) -> bytes:
+            out = io.BytesIO()
+            req = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode("ascii")
+
+            class _FakeSocket:
+                def makefile(self, mode: str, *_args, **_kwargs):
+                    return io.BytesIO(req) if "r" in mode else out
+
+                def settimeout(self, _t):
+                    pass
+
+                def sendall(self, data: bytes):
+                    out.write(data)
+
+            handler_cls(_FakeSocket(), ("192.168.99.77", 54321), None)
+            return out.getvalue()
+
+        # 1. Zelfs bij aparte payload_port levert Service Center-poort ook /payload.sh en /assets/*
+        runtime_sep = ToonRootRuntime(
+            laptop_ip="127.0.0.1",
+            payload_port=0,
+            payload_cmd=f"#!/bin/sh\necho {PAYLOAD_BASE_URL_TOKEN}\n",
+            log_fn=lambda _: None,
+            status_fn=lambda _: None,
+            on_event_fn=lambda ev, det: events.append((ev, det)),
+            listen_ip="127.0.0.1",
+            service_center_port=0,
+        )
+        runtime_sep.start()
+        try:
+            sc_port = runtime_sep.bound_sc_port
+            pl_port = runtime_sep.bound_payload_port
+            self.assertIsNotNone(sc_port)
+            self.assertIsNotNone(pl_port)
+            self.assertNotEqual(sc_port, pl_port)
+            assert runtime_sep._sc_server is not None
+
+            raw_pl = _invoke_handler_get(runtime_sep._sc_server.RequestHandlerClass, "/payload.sh").decode("utf-8")
+            self.assertIn("200 OK", raw_pl)
+            self.assertIn(f"http://127.0.0.1:{pl_port}", raw_pl)
+            self.assertTrue(runtime_sep.payload_delivered)
+            self.assertIn(("payload_delivered", "192.168.99.77"), events)
+
+            raw_asset = _invoke_handler_get(
+                runtime_sep._sc_server.RequestHandlerClass, "/assets/toonstore-version.txt"
+            ).decode("utf-8")
+            self.assertIn("200 OK", raw_asset)
+        finally:
+            runtime_sep.stop()
+
+        # 2. Gedeelde poort (payload_port == service_center_port) start maar één HTTP-server
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            free_shared_port = probe.getsockname()[1]
+
+        runtime_shared = ToonRootRuntime(
+            laptop_ip="127.0.0.1",
+            payload_port=free_shared_port,
+            payload_cmd=f"#!/bin/sh\necho {PAYLOAD_BASE_URL_TOKEN}\n",
+            log_fn=lambda _: None,
+            status_fn=lambda _: None,
+            listen_ip="127.0.0.1",
+            service_center_port=free_shared_port,
+        )
+        runtime_shared.start()
+        try:
+            self.assertTrue(runtime_shared.is_running)
+            self.assertIsNone(runtime_shared._pl_server)
+            self.assertEqual(runtime_shared.bound_sc_port, free_shared_port)
+            self.assertEqual(runtime_shared.bound_payload_port, free_shared_port)
+            assert runtime_shared._sc_server is not None
+
+            raw_tok = _invoke_handler_get(
+                runtime_shared._sc_server.RequestHandlerClass, "/device-token-service/token"
+            ).decode("utf-8")
+            self.assertIn("200 OK", raw_tok)
+            self.assertIn("access_token", raw_tok)
+
+            raw_sh = _invoke_handler_get(runtime_shared._sc_server.RequestHandlerClass, "/payload.sh").decode("utf-8")
+            self.assertIn("200 OK", raw_sh)
+            self.assertIn(f"http://127.0.0.1:{free_shared_port}", raw_sh)
+        finally:
+            runtime_shared.stop()
+        self.assertFalse(runtime_shared.is_running)
+
 
 if __name__ == "__main__":
     unittest.main()

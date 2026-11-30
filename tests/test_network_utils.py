@@ -176,6 +176,17 @@ class NetworkUtilsTests(unittest.TestCase):
         self.assertEqual(len(issues2), 3)
         self.assertIn("8082", issues2[2])
 
+        fake_shared_31080 = [
+            MagicMock(returncode=0, stdout="Rule Name: ToonRoot-DNS\nEnabled: Yes\nLocalPort: 53\n"),
+            MagicMock(returncode=0, stdout="Rule Name: ToonRoot-ServiceCenter\nEnabled: Yes\nLocalPort: 31080\n"),
+        ]
+        with patch("toon_root.network_utils.os.name", "nt"), patch(
+            "toon_root.network_utils.subprocess.run", side_effect=fake_shared_31080
+        ):
+            ok3, issues3 = check_windows_firewall_rules(31080)
+        self.assertTrue(ok3)
+        self.assertEqual(issues3, [])
+
 
 if __name__ == "__main__":
     unittest.main()

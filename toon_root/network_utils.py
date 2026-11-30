@@ -316,8 +316,9 @@ def check_windows_firewall_rules(payload_port: int) -> tuple[bool, list[str]]:
     expected: list[tuple[str, str]] = [
         ("ToonRoot-DNS", "53"),
         ("ToonRoot-ServiceCenter", "31080"),
-        ("ToonRoot-Payload", str(int(payload_port))),
     ]
+    if int(payload_port) != 31080:
+        expected.append(("ToonRoot-Payload", str(int(payload_port))))
     issues: list[str] = []
     for rule_name, expected_port in expected:
         try:

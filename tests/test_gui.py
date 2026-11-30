@@ -290,6 +290,23 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     checks_txt = gui.checks_text.get("1.0", "end-1c")
                     gui._copy_checks()
                     self.assertEqual(root.clipboard_get(), checks_txt)
+                    self.assertEqual(gui.payload_port_var.get(), "31080")
+
+                    # Payload watchdog waarschuwt bij uitblijven GET /payload.sh na GetUpgrade
+                    fake_wait_rt = MagicMock()
+                    fake_wait_rt.is_running = True
+                    fake_wait_rt.payload_delivered = False
+                    fake_wait_rt.bound_payload_port = 31080
+                    fake_wait_rt.payload_port = 31080
+                    fake_wait_rt.laptop_ip = "192.168.99.10"
+                    gui.toon_runtime = fake_wait_rt
+                    gui._schedule_payload_watchdog(delay_ms=10)
+                    root.after(40, root.quit)
+                    root.mainloop()
+                    self.assertIn(">15s", gui._live_checks["payload"].cget("text"))
+                    self.assertIn("DIAGNOSE STAP 3B (4)", gui.log_box.get("1.0", "end-1c"))
+                    gui._cancel_payload_watchdog()
+                    gui.toon_runtime = None
                 finally:
                     gui._on_close()
 
