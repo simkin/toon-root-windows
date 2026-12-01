@@ -228,9 +228,13 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     gui._on_prefer_latest_changed()
 
                     self.assertEqual(str(gui.chk_extra_ui_auto.cget("state")), "disabled")
+                    self.assertEqual(str(gui.chk_prefer_latest_extra.cget("state")), "disabled")
+                    self.assertEqual(str(gui.btn_refresh_extra_apps.cget("state")), "disabled")
                     gui.extra_ui_var.set("retoon")
                     gui._on_extra_ui_user_changed()
                     self.assertEqual(str(gui.chk_extra_ui_auto.cget("state")), "normal")
+                    self.assertEqual(str(gui.chk_prefer_latest_extra.cget("state")), "normal")
+                    self.assertEqual(str(gui.btn_refresh_extra_apps.cget("state")), "normal")
                     self.assertIn("Home Assistant", gui.extra_ui_hint_var.get())
                     self.assertIn('"retoon" "0"', gui.payload_editor.get("1.0", "end-1c"))
                     self.assertIn("RETOON APP", gui.payload_mode_var.get())

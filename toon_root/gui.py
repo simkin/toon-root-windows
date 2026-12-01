@@ -1502,6 +1502,7 @@ class ToonRootGUI:
             extra_row,
             text="Ververs versies",
             command=lambda: self._refresh_extra_app_versions_async(force=True),
+            state="disabled",
         )
         self.btn_refresh_extra_apps.pack(side="right")
 
@@ -1509,14 +1510,15 @@ class ToonRootGUI:
         source_row.pack(fill="x", pady=(1, 0))
         self.chk_prefer_latest_extra = tk.Checkbutton(
             source_row,
-            text="Eerst nieuwste versie ophalen van GitHub (offline fallback: gebundeld)",
+            text="Voor FreeToon/ReToon: eerst nieuwste ophalen van GitHub (offline fallback: gebundeld)",
             variable=self.prefer_latest_extra_var,
             command=self._on_prefer_latest_changed,
             bg="#f8fafc",
             activebackground="#f8fafc",
-            fg="#0f172a",
+            fg="#64748b",
             selectcolor="#ffffff",
             font=("Segoe UI", 8, "bold"),
+            state="disabled",
         )
         self.chk_prefer_latest_extra.pack(side="left")
         self.extra_app_versions_label = tk.Label(
@@ -2844,7 +2846,9 @@ class ToonRootGUI:
             src = src_labels.get(src_key, src_key)
             parts.append(f"{app_label}: v{info['version']} ({info['date']}, {src})")
         self.extra_app_versions_var.set("  |  ".join(parts))
-        if all(s == "online" for s in sources):
+        if self.extra_ui_var.get() == "none":
+            self.extra_app_versions_label.configure(fg="#64748b")
+        elif all(s == "online" for s in sources):
             self.extra_app_versions_label.configure(fg="#15803d")
         elif prefer and any(s == "bundled" for s in sources) and self._extra_apps_checked_online:
             self.extra_app_versions_label.configure(fg="#b45309")
@@ -2878,7 +2882,8 @@ class ToonRootGUI:
                 return
             try:
                 if self.root.winfo_exists():
-                    self.btn_refresh_extra_apps.configure(state="normal", text="Ververs versies")
+                    btn_state = "normal" if self.extra_ui_var.get() in ("freetoon", "retoon") else "disabled"
+                    self.btn_refresh_extra_apps.configure(state=btn_state, text="Ververs versies")
             except tk.TclError:
                 return
             self._update_extra_app_versions_label()
@@ -2950,12 +2955,20 @@ class ToonRootGUI:
         if ui == "none":
             self.extra_ui_auto_switch_var.set(False)
             self.chk_extra_ui_auto.configure(state="disabled")
+            self.chk_prefer_latest_extra.configure(state="disabled", fg="#64748b")
+            self.btn_refresh_extra_apps.configure(state="disabled")
             self.extra_ui_hint_label.configure(fg="#334155")
         elif ui == "freetoon":
             self.chk_extra_ui_auto.configure(state="normal")
+            self.chk_prefer_latest_extra.configure(state="normal", fg="#0f172a")
+            if not self._extra_fetch_busy:
+                self.btn_refresh_extra_apps.configure(state="normal")
             self.extra_ui_hint_label.configure(fg="#1e40af")
         else:
             self.chk_extra_ui_auto.configure(state="normal")
+            self.chk_prefer_latest_extra.configure(state="normal", fg="#0f172a")
+            if not self._extra_fetch_busy:
+                self.btn_refresh_extra_apps.configure(state="normal")
             self.extra_ui_hint_label.configure(fg="#92400e")
         self._update_extra_app_versions_label()
 
@@ -4565,7 +4578,11 @@ class ToonRootGUI:
             return
 
         def _finish_start() -> None:
-            if self.prefer_latest_extra_var.get() and not self._extra_apps_checked_online:
+            if (
+                self.extra_ui_var.get() in ("freetoon", "retoon")
+                and self.prefer_latest_extra_var.get()
+                and not self._extra_apps_checked_online
+            ):
                 self._refresh_extra_app_versions_async(force=False)
 
             self._reset_live_checks()
