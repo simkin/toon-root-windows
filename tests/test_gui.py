@@ -427,6 +427,9 @@ class GuiAndSelfTestTests(unittest.TestCase):
                         root.update()
                     self.assertEqual(str(gui.btn_update_check.cget("text")), "Update v9.9.9!")
                     self.assertIn("[UPDATE]", gui.log_box.get("1.0", "end-1c"))
+                    self.assertIn("v9.9.9", gui.status_var.get())
+                    self.assertIsNotNone(gui._update_dialog)
+                    self.assertTrue(gui._update_dialog.winfo_exists())
 
                     gui.toon_runtime = None
                 finally:

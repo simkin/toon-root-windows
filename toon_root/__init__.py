@@ -1,6 +1,6 @@
 """Toon 1 & 2 Root Assistent pakket voor Windows en UniFi OS / Cloud Connector."""
 
-__version__ = "1.0.8"
+__version__ = "1.0.9"
 
 from toon_root.dns_server import LocalDNSServer
 from toon_root.http_servers import (

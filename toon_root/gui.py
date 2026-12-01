@@ -344,6 +344,8 @@ class ToonRootGUI:
         self._update_check_busy = False
         self._latest_update_info: UpdateCheckResult | None = None
         self._update_check_after_id: str | None = None
+        self._update_dialog: tk.Toplevel | None = None
+        self._auto_prompted_version: str = ""
         self._loading_settings = False
         self._last_local_url = "https://192.168.1.1"
         self._saved_new_psk = "ToonRoot2026!"
@@ -3238,8 +3240,11 @@ class ToonRootGUI:
                     f"[UPDATE] Nieuwe versie beschikbaar: v{result.latest_version} (huidige: v{result.current_version}). "
                     "Klik rechtsboven op de Update-knop om bij te werken."
                 )
-                if user_initiated:
-                    self.set_status(f"Update beschikbaar: v{result.latest_version}")
+                self.set_status(
+                    f"Nieuwe update beschikbaar: v{result.latest_version} — klik op 'Nu Upgraden & Herstarten' of rechtsboven op Update."
+                )
+                if user_initiated or self._auto_prompted_version != result.latest_version:
+                    self._auto_prompted_version = result.latest_version
                     self._show_update_dialog(result)
                 return
 
@@ -3285,10 +3290,30 @@ class ToonRootGUI:
         self._finalize_close()
 
     def _show_update_dialog(self, result: UpdateCheckResult) -> None:
+        if self._update_dialog is not None:
+            try:
+                if self._update_dialog.winfo_exists():
+                    self._update_dialog.lift()
+                    self._update_dialog.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self._update_dialog = None
+
         dlg = tk.Toplevel(self.root)
+        self._update_dialog = dlg
         dlg.title(f"Update beschikbaar: v{result.latest_version}")
         dlg.geometry("680x480")
         dlg.transient(self.root)
+
+        def _close_dlg() -> None:
+            self._update_dialog = None
+            try:
+                dlg.destroy()
+            except tk.TclError:
+                pass
+
+        dlg.protocol("WM_DELETE_WINDOW", _close_dlg)
 
         wrap = ttk.Frame(dlg, padding=14)
         wrap.pack(fill="both", expand=True)
@@ -3332,7 +3357,7 @@ class ToonRootGUI:
         )
         btn_browser.pack(side="left")
 
-        btn_close = ttk.Button(btn_row, text="Later", command=dlg.destroy)
+        btn_close = ttk.Button(btn_row, text="Later", command=_close_dlg)
         btn_close.pack(side="right")
 
         btn_upgrade = ttk.Button(btn_row, text="Nu Upgraden & Herstarten", style="Primary.TButton")
