@@ -458,6 +458,9 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertFalse(gui2.use_1_1_inject_var.get())
 
                     gui2.use_1_1_inject_var.set(True)
+                    gui2._run_preflight_checks()
+                    self.assertIn("werkt NIET achter een gewone router", gui2.checks_text.get("1.0", "end-1c"))
+                    self.assertIn("werkt ook offline zonder WAN", gui2.checks_text.get("1.0", "end-1c"))
                     gui2._save_settings()
                     gui2.use_1_1_inject_var.set(False)
                     gui2._load_settings()
