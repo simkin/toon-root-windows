@@ -181,13 +181,19 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     checks_txt = gui.checks_text.get("1.0", "end-1c")
                     self.assertNotIn("valt NIET binnen test-VLAN", checks_txt)
                     self.assertIn("Nog geen test-VLAN actief", checks_txt)
-                    # Standaard opstart-payload is Test-payload en de highlight moet daarbij aansluiten
+                    # Standaard opstart-payload is Root-payload zodat gebruikers niet per ongeluk alleen testen
+                    self.assertIn("ROOT-PAYLOAD", gui.payload_mode_var.get())
+                    self.assertEqual(str(gui.btn_root_payload.cget("style")), "Primary.TButton")
+                    self.assertEqual(str(gui.btn_test_payload.cget("style")), "TButton")
+                    self.assertEqual(str(gui.btn_diag_payload.cget("style")), "TButton")
+
+                    # Test-payload, Root-payload en Credits zijn aanwezig voor Toon 1 & Toon 2
+                    gui._set_test_payload()
+                    self.assertIn("killall -9 qt-gui", gui.payload_editor.get("1.0", "end-1c"))
                     self.assertIn("TEST-PAYLOAD", gui.payload_mode_var.get())
                     self.assertEqual(str(gui.btn_test_payload.cget("style")), "Primary.TButton")
                     self.assertEqual(str(gui.btn_root_payload.cget("style")), "TButton")
-                    self.assertEqual(str(gui.btn_diag_payload.cget("style")), "TButton")
 
-                    # Root-payload preset en Credits zijn aanwezig voor Toon 1 & Toon 2
                     gui._set_root_payload()
                     root_txt = gui.payload_editor.get("1.0", "end-1c")
                     self.assertIn(f"{PAYLOAD_BASE_URL_TOKEN}/assets/toon_apply_root.sh", root_txt)
@@ -204,10 +210,10 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertEqual(str(gui.btn_diag_payload.cget("style")), "Primary.TButton")
                     self.assertEqual(str(gui.btn_root_payload.cget("style")), "TButton")
 
-                    gui._set_test_payload()
-                    self.assertIn("killall -9 qt-gui", gui.payload_editor.get("1.0", "end-1c"))
-                    self.assertIn("TEST-PAYLOAD", gui.payload_mode_var.get())
-                    self.assertEqual(str(gui.btn_test_payload.cget("style")), "Primary.TButton")
+                    # Terug naar Root-payload
+                    gui._set_root_payload()
+                    self.assertIn("ROOT-PAYLOAD", gui.payload_mode_var.get())
+                    self.assertEqual(str(gui.btn_root_payload.cget("style")), "Primary.TButton")
                     self.assertEqual(str(gui.btn_diag_payload.cget("style")), "TButton")
 
                     # FreeToon & ReToon opties bij Root-payload inclusief Home Assistant toelichting + versie/datum
@@ -295,6 +301,18 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     root.update()
                     self.assertEqual(gui._detected_toon_ip, "192.168.99.55")
                     self.assertIn("ssh root@192.168.99.55", gui.toon_ssh_var.get())
+                    gui._copy_ssh_command()
+                    copied_ssh = root.clipboard_get()
+                    self.assertIn("HostKeyAlgorithms=+ssh-rsa", copied_ssh)
+                    self.assertIn("KexAlgorithms=+diffie-hellman-group14-sha1", copied_ssh)
+
+                    # toon_apply_root.sh gebruikt valide iptables-restore regels, pauzeert happ_scsync en installeert ToonStore op nxt
+                    apply_sh = (Path(__file__).resolve().parents[1] / "toon_root" / "assets" / "toon_apply_root.sh").read_text(encoding="utf-8")
+                    self.assertIn("-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT", apply_sh)
+                    self.assertNotIn("-I INPUT -j ACCEPT", apply_sh)
+                    self.assertIn("killall -STOP happ_scsync", apply_sh)
+                    self.assertIn('"$ARCH" = "nxt"', apply_sh)
+                    self.assertNotIn("sed -n -r", apply_sh)
                     self.assertEqual(str(gui.btn_copy_ssh.cget("state")), "normal")
                     self.assertEqual(str(gui.btn_open_ssh.cget("state")), "normal")
 

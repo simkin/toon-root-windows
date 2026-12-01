@@ -67,7 +67,7 @@ Kies bovenaan één van de twee opties:
 
 ### Stap 3 — Servers starten & Toon rooten
 1. Klik op **Start DNS + 31080/Payload** (en eventueel op **Zelftest Servers** om te testen of DNS, `:31080` en de Payload-poort lokaal werken).
-2. Wil je eerst veilig controleren of de command-injection op jouw Toon binnenkomt? Laat dan **Test-payload (scherm + herstart GUI)** staan. Voor het echte rooten klik je op **Root-payload (Toon 1 & 2, zelfvoorzienend)**.
+2. Standaard staat **Root-payload (Toon 1 & 2, zelfvoorzienend)** geselecteerd zodat Toon direct wordt geroot en niet per ongeluk alleen de testmelding krijgt. Wil je toch eerst veilig testen of de Toon-opdracht aankomt zonder iets aan Toon te wijzigen, klik dan eerst op **Test-payload (scherm + herstart GUI)** en schakel daarna terug naar **Root-payload**.
    - Optioneel kun je daaronder meteen kiezen om **FreeToon** (snelle, moderne LVGL-interface voor iedereen, 100% omkeerbaar) of **ReToon** (**vooral interessant als je al Home Assistant gebruikt in huis** — wandpaneel met HA-dashboards, MQTT en Z-Wave JS; volgens de makers nog in testfase) als ToonStore-app mee te installeren, en optioneel direct na het rooten te laten starten.
    - Standaard haalt de app voor **FreeToon** en **ReToon** eerst de nieuwste release (met versienummer en datum) op van GitHub naar `%USERPROFILE%\.toon_root_cache`; zonder internet (of als je dat uitvinkt) valt hij automatisch terug op de gebundelde pakketten (`freetoon` `1.0.9` van `2026-11-24` en `retoon` `1.0.18` van `2026-11-17`).
 3. Verbind je Toon met het ingestelde Wi-Fi:

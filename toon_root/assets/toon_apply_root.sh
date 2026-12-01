@@ -26,7 +26,10 @@ detect_arch_and_version() {
     else
         ARCH="qb2"
     fi
-    RUNNINGVERSION=$(opkg list-installed "base-${ARCH}-*" 2>/dev/null | sed -n -r 's/.* - ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n 1)
+    RUNNINGVERSION=$(opkg list-installed "base-${ARCH}-*" 2>/dev/null | sed -n 's/.* - \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)
+    if [ -z "$RUNNINGVERSION" ] && [ -f /HCBv2/etc/qmf_release.xml ]; then
+        RUNNINGVERSION=$(sed -n 's/.*<version>\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)<.*/\1/p' /HCBv2/etc/qmf_release.xml | head -n 1)
+    fi
     VERS_MAJOR=$(printf '%s' "$RUNNINGVERSION" | cut -d. -f1)
     VERS_MINOR=$(printf '%s' "$RUNNINGVERSION" | cut -d. -f2)
     VERS_MAJOR=${VERS_MAJOR:-0}
@@ -34,18 +37,36 @@ detect_arch_and_version() {
     log_msg "Detected device: arch=${ARCH}, firmware=${RUNNINGVERSION:-unknown}"
 }
 
+patch_iptables_conf() {
+    CONF="/etc/default/iptables.conf"
+    [ -f "$CONF" ] || return 0
+    sed -i 's/^#-A/-A/' "$CONF" >> "$LOG_FILE" 2>&1
+    if ! grep -q -- "--dport 22 -j ACCEPT" "$CONF" 2>/dev/null; then
+        if grep -q -- "-A INPUT -j HCB-INPUT" "$CONF" 2>/dev/null; then
+            awk '/-A INPUT -j HCB-INPUT/ && !done { print "-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT"; print "-A INPUT -p tcp -m tcp --dport 80 -j ACCEPT"; done=1 } { print }' "$CONF" > "${CONF}.tmp" && mv -f "${CONF}.tmp" "$CONF"
+        else
+            printf '%s\n%s\n' '-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT' '-A INPUT -p tcp -m tcp --dport 80 -j ACCEPT' >> "$CONF"
+        fi
+    fi
+}
+
 open_initial_firewall() {
     iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1
     iptables -I INPUT -p tcp --dport 22 -j ACCEPT >/dev/null 2>&1
     if [ -f /etc/default/iptables.conf ]; then
-        cp /etc/default/iptables.conf "${BACKUP_DIR}/iptables.conf.bak" 2>/dev/null
-        sed -i 's/^#-A/-A/' /etc/default/iptables.conf >> "$LOG_FILE" 2>&1
+        [ ! -f "${BACKUP_DIR}/iptables.conf.bak" ] && cp /etc/default/iptables.conf "${BACKUP_DIR}/iptables.conf.bak" 2>/dev/null
+        patch_iptables_conf
     fi
-    if [ -d /etc/rcS.d ] && [ ! -f /etc/rcS.d/S39fixiptables ]; then
+    if [ -d /etc/rcS.d ]; then
         cat <<'EOF' > /etc/rcS.d/S39fixiptables
 #!/bin/sh
-if [ -f /etc/default/iptables.conf ] && ! grep -q -- "-I INPUT -j ACCEPT" /etc/default/iptables.conf 2>/dev/null; then
-    sed -i '/-A INPUT -j HCB-INPUT/a\#allow local input for rooted Toon\n-I INPUT -j ACCEPT' /etc/default/iptables.conf 2>/dev/null
+CONF="/etc/default/iptables.conf"
+if [ -f "$CONF" ] && ! grep -q -- "--dport 22 -j ACCEPT" "$CONF" 2>/dev/null; then
+    if grep -q -- "-A INPUT -j HCB-INPUT" "$CONF" 2>/dev/null; then
+        awk '/-A INPUT -j HCB-INPUT/ && !done { print "-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT"; print "-A INPUT -p tcp -m tcp --dport 80 -j ACCEPT"; done=1 } { print }' "$CONF" > "${CONF}.tmp" && mv -f "${CONF}.tmp" "$CONF"
+    else
+        printf '%s\n%s\n' '-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT' '-A INPUT -p tcp -m tcp --dport 80 -j ACCEPT' >> "$CONF"
+    fi
 fi
 EOF
         chmod +x /etc/rcS.d/S39fixiptables 2>/dev/null
@@ -53,8 +74,8 @@ EOF
 }
 
 install_dropbear_and_password() {
-    cp /etc/passwd "${BACKUP_DIR}/passwd.bak" 2>/dev/null
-    [ -f /etc/shadow ] && cp /etc/shadow "${BACKUP_DIR}/shadow.bak" 2>/dev/null
+    [ ! -f "${BACKUP_DIR}/passwd.bak" ] && cp /etc/passwd "${BACKUP_DIR}/passwd.bak" 2>/dev/null
+    [ -f /etc/shadow ] && [ ! -f "${BACKUP_DIR}/shadow.bak" ] && cp /etc/shadow "${BACKUP_DIR}/shadow.bak" 2>/dev/null
 
     if [ "$ARCH" = "nxt" ]; then
         IPK_NAME="dropbear_2014.66-r0_cortexa9hf-vfp-neon.ipk"
@@ -67,7 +88,8 @@ install_dropbear_and_password() {
     if [ -n "$ASSET_BASE_URL" ]; then
         log_msg "Downloading ${IPK_NAME} from ${ASSET_BASE_URL}..."
         if curl -fNks --connect-timeout 3 --max-time 30 "${ASSET_BASE_URL}/${IPK_NAME}" -o "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 && [ -s "/tmp/${IPK_NAME}" ]; then
-            opkg install --force-reinstall "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 || \
+            opkg install --force-downgrade --force-overwrite --force-reinstall "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 || \
+                opkg install --force-reinstall "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 || \
                 opkg install "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 || \
                 log_msg "[WARN] opkg install ${IPK_NAME} returned non-zero"
         else
@@ -76,6 +98,7 @@ install_dropbear_and_password() {
         rm -f "/tmp/${IPK_NAME}"
     fi
 
+    [ ! -f "$TARGET_AUTH" ] && TARGET_AUTH="/etc/passwd"
     if [ -f "$TARGET_AUTH" ]; then
         AUTH_BAK="${BACKUP_DIR}/passwd.bak"
         [ "$TARGET_AUTH" = "/etc/shadow" ] && AUTH_BAK="${BACKUP_DIR}/shadow.bak"
@@ -86,11 +109,27 @@ install_dropbear_and_password() {
         fi
     fi
 
-    /etc/init.d/iptables restart >> "$LOG_FILE" 2>&1
+    if [ -x /usr/sbin/update-rc.d ] && [ -x /etc/init.d/dropbear ]; then
+        /usr/sbin/update-rc.d dropbear defaults >/dev/null 2>&1 || true
+    fi
+    if [ ! -d /etc/dropbear ]; then
+        mkdir -p /etc/dropbear
+    fi
+    if [ ! -s /etc/dropbear/dropbear_rsa_host_key ] && command -v dropbearkey >/dev/null 2>&1; then
+        dropbearkey -t rsa -f /etc/dropbear/dropbear_rsa_host_key >> "$LOG_FILE" 2>&1 || true
+    fi
+
+    /etc/init.d/iptables restart >> "$LOG_FILE" 2>&1 || true
     iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1
     iptables -I INPUT -p tcp --dport 22 -j ACCEPT >/dev/null 2>&1
-    /etc/init.d/dropbear restart >> "$LOG_FILE" 2>&1 || /etc/init.d/dropbear start >> "$LOG_FILE" 2>&1
-    log_msg "SSH (dropbear) started — login: root / password: toon"
+    /etc/init.d/dropbear restart >> "$LOG_FILE" 2>&1 || /etc/init.d/dropbear start >> "$LOG_FILE" 2>&1 || true
+    if ps | grep -q '[d]ropbear'; then
+        log_msg "SSH (dropbear) started — login: root / password: toon"
+    else
+        log_msg "[WARN] dropbear process not detected after init.d start; attempting direct launch"
+        /usr/sbin/dropbear -r /etc/dropbear/dropbear_rsa_host_key >> "$LOG_FILE" 2>&1 || true
+        ps | grep -q '[d]ropbear' && log_msg "SSH (dropbear) started directly — login: root / password: toon" || log_msg "[WARN] dropbear could not be started"
+    fi
 }
 
 patch_timeserver_and_hosts() {
@@ -134,7 +173,9 @@ disable_quby_vpn_and_telemetry() {
 
     CFG_SCSYNC="/qmf/config/config_happ_scsync.xml"
     if [ -f "$CFG_SCSYNC" ]; then
-        cp "$CFG_SCSYNC" "${BACKUP_DIR}/config_happ_scsync.xml.bak" 2>/dev/null
+        # Pauzeer happ_scsync zodat hij geen oude <activated>0</activated> uit RAM terugschrijft bij herstart
+        killall -STOP happ_scsync >/dev/null 2>&1 || true
+        [ ! -f "${BACKUP_DIR}/config_happ_scsync.xml.bak" ] && cp "$CFG_SCSYNC" "${BACKUP_DIR}/config_happ_scsync.xml.bak" 2>/dev/null
         sed -i 's~Standalone~Toon~g' "$CFG_SCSYNC"
         sed -i 's~<activated>0</activated>~<activated>1</activated>~g' "$CFG_SCSYNC"
         sed -i 's~<wizardDone>0</wizardDone>~<wizardDone>1</wizardDone>~g' "$CFG_SCSYNC"
@@ -146,6 +187,9 @@ disable_quby_vpn_and_telemetry() {
         if [ "$ARCH" = "nxt" ] && ! tr -d ' \t\r\n' < "$CFG_SCSYNC" | grep -q "<feature>displayAutoBrightness"; then
             sed -i 's~</features>~<feature>displayAutoBrightness</feature></features>~' "$CFG_SCSYNC"
         fi
+        sync
+        killall -9 happ_scsync >/dev/null 2>&1 || true
+        grep -q "<activated>1</activated>" "$CFG_SCSYNC" 2>/dev/null && log_msg "Patched config_happ_scsync.xml (activated=1)"
     fi
 
     TENANT_XML="/HCBv2/etc/qmf_tenant.xml"
@@ -279,7 +323,7 @@ install_ui_mods_and_toonstore() {
         fi
     fi
 
-    if [ "$VERS_MAJOR" -gt 4 ]; then
+    if [ "$ARCH" = "nxt" ] || [ "$VERS_MAJOR" -gt 4 ] || { [ "$VERS_MAJOR" -eq 4 ] && [ "$VERS_MINOR" -ge 16 ]; }; then
         install_bundled_qml_app toonstore 1 || log_msg "[WARN] Could not install bundled ToonStore"
     fi
 }
@@ -352,7 +396,7 @@ install_tsc_helper() {
             mv -f /usr/bin/tsc.new /usr/bin/tsc
             chmod +x /usr/bin/tsc
             if [ -f /etc/inittab ] && ! grep -q "^tscs:" /etc/inittab; then
-                sed -i '/qtqt/a\tscs:245:respawn:/usr/bin/tsc >/var/log/tsc 2>&1' /etc/inittab
+                printf 'tscs:245:respawn:/usr/bin/tsc >/var/log/tsc 2>&1\n' >> /etc/inittab
             fi
             init q >/dev/null 2>&1
             log_msg "Installed rewritten /usr/bin/tsc helper daemon"

@@ -67,6 +67,11 @@ from toon_root.unifi_client import (
 )
 
 MAX_LOG_LINES = 2000
+TOON_SSH_LEGACY_OPTS = (
+    "-o HostKeyAlgorithms=+ssh-rsa "
+    "-o PubkeyAcceptedAlgorithms=+ssh-rsa "
+    "-o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1"
+)
 
 DEFAULT_TEST_PAYLOAD = (
     "#!/bin/sh\n"
@@ -1389,14 +1394,14 @@ class ToonRootGUI:
             p_btns,
             text="Root-payload (Toon 1 & 2, zelfvoorzienend)",
             command=self._set_root_payload,
-            style="TButton",
+            style="Primary.TButton",
         )
         self.btn_root_payload.pack(side="left")
         self.btn_test_payload = ttk.Button(
             p_btns,
             text="Test-payload (scherm + herstart GUI)",
             command=self._set_test_payload,
-            style="Primary.TButton",
+            style="TButton",
         )
         self.btn_test_payload.pack(side="left", padx=6)
         self.btn_diag_payload = ttk.Button(
@@ -1542,7 +1547,7 @@ class ToonRootGUI:
             highlightcolor="#2563eb",
         )
         self.payload_editor.pack(fill="both", expand=True)
-        self.payload_editor.insert("1.0", DEFAULT_TEST_PAYLOAD)
+        self.payload_editor.insert("1.0", SELF_CONTAINED_ROOT_PAYLOAD)
         self._sync_runtime_payload_live(announce=False)
         self.payload_editor.bind("<KeyRelease>", lambda _e: self._sync_runtime_payload_live(announce=False))
 
@@ -3041,16 +3046,19 @@ class ToonRootGUI:
     def _copy_ssh_command(self) -> None:
         if not self._detected_toon_ip:
             return
-        cmd = f"ssh root@{self._detected_toon_ip}"
+        cmd = f"ssh {TOON_SSH_LEGACY_OPTS} root@{self._detected_toon_ip}"
         self.root.clipboard_clear()
         self.root.clipboard_append(cmd)
-        self.set_status(f"SSH-commando gekopieerd: {cmd} (wachtwoord: toon)")
+        self.set_status(f"SSH-commando gekopieerd (incl. legacy Dropbear opties): {cmd} (wachtwoord: toon)")
 
     def _open_ssh_terminal(self) -> None:
         if not self._detected_toon_ip:
             return
         if os.name != "nt":
-            messagebox.showinfo("SSH", f"Verbind handmatig via:\nssh root@{self._detected_toon_ip}\n(wachtwoord: toon)")
+            messagebox.showinfo(
+                "SSH",
+                f"Verbind handmatig via:\nssh {TOON_SSH_LEGACY_OPTS} root@{self._detected_toon_ip}\n(wachtwoord: toon)",
+            )
             return
         ip = self._detected_toon_ip
         try:
@@ -3059,7 +3067,8 @@ class ToonRootGUI:
                     "powershell",
                     "-NoExit",
                     "-Command",
-                    f"Write-Host 'Verbinden met Toon op {ip} (wachtwoord: toon)' -ForegroundColor Cyan; ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL root@{ip}",
+                    f"Write-Host 'Verbinden met Toon op {ip} (wachtwoord: toon)' -ForegroundColor Cyan; "
+                    f"ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL {TOON_SSH_LEGACY_OPTS} root@{ip}",
                 ]
             )
         except OSError as exc:
@@ -4189,7 +4198,8 @@ class ToonRootGUI:
                                     )
                                     self._show_live_alert(
                                         f"Klaar! Je Toon ({toon_ip}) is succesvol geroot. "
-                                        "Je kunt nu verbinden via 'Open SSH' (root / toon) en daarna op 'Stop Alles' klikken.",
+                                        "Je kunt nu verbinden via 'Open SSH' (root / toon) en daarna op 'Stop Alles' klikken.\n"
+                                        "Op 4.9.x recovery-firmware verschijnt het extra TSC-menu in Instellingen pas na updaten naar >=4.16/5.x (ToonStore + SSH werken wel direct).",
                                         level="info",
                                     )
                                     self.set_status(
@@ -4242,20 +4252,38 @@ class ToonRootGUI:
                 stop_evt.wait(1.5)
 
             if not stop_evt.is_set() and not self._is_closing:
-                self._append_log(
-                    f"Polling van {url} gestopt zonder eindmarkering (Toon is mogelijk al herstart). Controleer met 'Open SSH' op {toon_ip}."
-                )
+                if saw_log:
+                    self._append_log(
+                        f"Polling van {url} gestopt zonder eindmarkering (Toon is mogelijk al herstart). Controleer met 'Open SSH' op {toon_ip}."
+                    )
+                else:
+                    self._append_log(
+                        f"[LET OP] {url} bleef 180s onbereikbaar (geen /rsrc/log gezien). "
+                        "Controleer Tab 4 (Live Logs) of toon_apply_root.sh is opgehaald en test 'Open SSH'."
+                    )
+
                 def _timeout_poll_ui() -> None:
-                    self._stage_state["payload_done"] = True
-                    self._set_step_state("payload", "done")
-                    self._show_live_alert(
-                        f"Toon ({toon_ip}) is vermoedelijk al herstart na uitvoeren van het script. "
-                        "Klik op 'Open SSH' hieronder om te controleren of SSH (wachtwoord: toon) werkt.",
-                        level="info",
-                    )
-                    self.set_status(
-                        f"Geen verdere log-updates op {toon_ip} — Toon is mogelijk al herstart; probeer SSH (root / toon)."
-                    )
+                    if saw_log:
+                        self._stage_state["payload_done"] = True
+                        self._set_step_state("payload", "done")
+                        self._show_live_alert(
+                            f"Toon ({toon_ip}) is vermoedelijk al herstart na uitvoeren van het script. "
+                            "Klik op 'Open SSH' hieronder om te controleren of SSH (wachtwoord: toon) werkt.",
+                            level="info",
+                        )
+                        self.set_status(
+                            f"Geen verdere log-updates op {toon_ip} — Toon is mogelijk al herstart; probeer SSH (root / toon)."
+                        )
+                    else:
+                        self._set_step_state("payload", "active")
+                        self._show_live_alert(
+                            f"Toon ({toon_ip}) haalde het script op, maar /rsrc/log op poort 80 werd niet bereikbaar.\n"
+                            "Test met 'Open SSH' (root / toon) of hij wel geroot is, of bekijk Tab 4 (Live Logs) of toon_apply_root.sh en dropbear zijn gedownload.",
+                            level="warn",
+                        )
+                        self.set_status(
+                            f"Geen /rsrc/log reactie van {toon_ip} — controleer Tab 4 Live Logs of probeer 'Open SSH'."
+                        )
 
                 self._safe_ui(_timeout_poll_ui)
 
