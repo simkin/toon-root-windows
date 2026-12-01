@@ -26,6 +26,12 @@ SHORT_PAYLOAD_DOMAIN = "r.t"
 INTERCEPT_DOMAINS = frozenset({INTERCEPT_DOMAIN, SHORT_PAYLOAD_DOMAIN})
 
 
+def is_intercept_domain(qname: str) -> bool:
+    """Controleer of een domeinnaam feed.hae.int of r.t (incl. lokale search-suffix zoals r.t.lan) is."""
+    host = (qname or "").rstrip(".").lower()
+    return host in INTERCEPT_DOMAINS or host.startswith(f"{SHORT_PAYLOAD_DOMAIN}.")
+
+
 def is_blocked_domain(qname: str) -> bool:
     """Controleer of een domeinnaam exact of als subdomein onder BLOCKED_DOMAINS valt."""
     host = (qname or "").rstrip(".").lower()
@@ -227,7 +233,7 @@ class LocalDNSServer:
             self._thread.start()
 
         self.log(
-            f"DNS gestart op {self.listen_ip}:{self._bound_port} -> {INTERCEPT_DOMAIN} wijst naar {self.target_ip}"
+            f"DNS gestart op {self.listen_ip}:{self._bound_port} -> {INTERCEPT_DOMAIN} en {SHORT_PAYLOAD_DOMAIN} wijzen naar {self.target_ip}"
         )
 
     def stop(self) -> None:
@@ -295,7 +301,7 @@ class LocalDNSServer:
             qname = query.qname
             qtype_str = _qtype_label(query.qtype)
 
-            if qname in INTERCEPT_DOMAINS:
+            if is_intercept_domain(qname):
                 self._inc_stat("feed")
                 is_new_client = False
                 with self._lock:
@@ -378,7 +384,7 @@ class LocalDNSServer:
             needs_forward = False
             try:
                 q = parse_dns_query(data)
-                needs_forward = q.qname not in INTERCEPT_DOMAINS and not is_blocked_domain(q.qname)
+                needs_forward = not is_intercept_domain(q.qname) and not is_blocked_domain(q.qname)
             except Exception:
                 needs_forward = False
 

