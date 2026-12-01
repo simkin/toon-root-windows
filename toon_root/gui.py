@@ -2778,12 +2778,12 @@ class ToonRootGUI:
             fw_ports_label = "UDP/53 en TCP/31080" if p_port == 31080 else f"UDP/53, TCP/31080 en TCP/{p_port}"
             entries.append(("ok", f"[OK] Windows Firewall-regels voor {fw_ports_label} aanwezig.\n"))
         else:
-            has_warn = True
+            has_error = True
             entries.append(
                 (
-                    "warn",
-                    f"[LET OP] Windows Firewall: {', '.join(fw_issues)} "
-                    "(geen harde blokkade om te starten, maar zonder poort-regel kan Windows Firewall de Toon tegenhouden — klik 1x op 'Windows Firewall Openzetten' of kies 'Ja' bij Starten).\n",
+                    "err",
+                    f"[FOUT] Windows Firewall: {', '.join(fw_issues)} — hierdoor kan Toon geen verbinding maken (blokkeert het proces). "
+                    "Klik hieronder op 'Windows Firewall Openzetten'.\n",
                 )
             )
 
@@ -4655,8 +4655,8 @@ class ToonRootGUI:
                     return
 
                 add_fw = messagebox.askyesno(
-                    "Windows Firewall-regels ontbreken",
-                    f"Controles zagen firewall-aandachtspunt(en):\n- "
+                    "Windows Firewall-regels vereist",
+                    f"Windows Firewall blokkeert anders het proces:\n- "
                     + "\n- ".join(fw_issues)
                     + f"\n\nZonder regels voor {fw_ports_desc} kan de Toon geen verbinding maken.\n\n"
                     "Nu automatisch toevoegen voordat de servers starten?",
@@ -4668,6 +4668,13 @@ class ToonRootGUI:
                         refresh_after=False,
                         on_complete=_on_fw_ready,
                     )
+                    return
+                if not messagebox.askyesno(
+                    "Starten geblokkeerd door ontbrekende firewallregels",
+                    "De servers zijn niet gestart omdat vereiste Windows Firewall-regels ontbreken.\n\n"
+                    "Alleen toch doorgaan als je een aparte firewall gebruikt (bijv. Bitdefender/Norton) waarin deze poorten al openstaan?",
+                ):
+                    self.notebook.select(0)
                     return
 
         _finish_start()

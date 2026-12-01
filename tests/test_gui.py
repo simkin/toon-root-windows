@@ -280,8 +280,12 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     gui.subnet_var.set("192.168.99.1/24")
                     gui.vlan_dns_var.set("192.168.99.10")
                     gui.ip_var.set("192.168.99.20")
-                    with patch("toon_root.gui.get_local_ipv4_addresses", return_value=["192.168.99.20"]):
+                    with patch("toon_root.gui.get_local_ipv4_addresses", return_value=["192.168.99.20"]), patch(
+                        "toon_root.gui.check_windows_firewall_rules",
+                        return_value=(False, ["ToonRoot-Payload dekt huidige poort 80 niet"]),
+                    ):
                         gui._run_preflight_checks(user_initiated=True)
+                    self.assertIn("[FOUT] Windows Firewall: ToonRoot-Payload dekt huidige poort 80 niet", gui.checks_text.get("1.0", "end-1c"))
                     self.assertIn("Controle (", gui.status_var.get())
                     self.assertIn("Controle uitgevoerd om", gui.checks_text.get("1.0", "end-1c"))
                     self.assertEqual(str(gui.btn_sync_vlan_dns.cget("state")), "normal")
