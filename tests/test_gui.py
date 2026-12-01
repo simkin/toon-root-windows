@@ -297,7 +297,7 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     checks_txt = gui.checks_text.get("1.0", "end-1c")
                     gui._copy_checks()
                     self.assertEqual(root.clipboard_get(), checks_txt)
-                    self.assertEqual(gui.payload_port_var.get(), "31080")
+                    self.assertEqual(gui.payload_port_var.get(), "80")
 
                     # Begeleide alerts voor DNS-, SC-, activatie-, firmware- en payload-stadia in Stap 3B
                     fake_wait_rt = MagicMock()
@@ -378,10 +378,17 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     gui._on_close()
 
                 # Firmware-classificatie voor <5.x, 5.x, 5.xx.100 en Toon 1 (qb2) vs Toon 2 (nxt)
-                lvl_49, msg_49, act_49 = build_payload_timeout_guidance("nxt", "4.9.25", False, "http://1.2.3.4:31080/payload.sh")
+                lvl_49, msg_49, act_49 = build_payload_timeout_guidance("nxt", "4.9.124", False, "http://1.2.3.4:31080/payload.sh", payload_port=31080)
                 self.assertEqual(lvl_49, "warn")
                 self.assertNotIn("Voer dan eerst Toon 2 recovery", msg_49)
+                self.assertIn("naar 80", msg_49)
+                self.assertIn("GL.iNet", msg_49)
                 self.assertIn("fw", act_49)
+
+                lvl_49_80, msg_49_80, _ = build_payload_timeout_guidance("nxt", "4.9.124", False, "http://1.2.3.4/payload.sh", payload_port=80)
+                self.assertEqual(lvl_49_80, "warn")
+                self.assertIn("TCP/80", msg_49_80)
+                self.assertIn("31080", msg_49_80)
 
                 lvl_qb_100, msg_qb_100, _ = build_payload_timeout_guidance("qb2", "5.49.100", True, "http://1.2.3.4:31080/payload.sh")
                 self.assertEqual(lvl_qb_100, "err")
@@ -395,7 +402,7 @@ class GuiAndSelfTestTests(unittest.TestCase):
                 self.assertTrue((Path(tmpdir) / ".toon_root_settings.json").is_file())
                 self.assertTrue((Path(tmpdir) / ".toon_root_profiles.json").is_file())
 
-                # Oude v1-instelling met payload_port=8081 migreert eenmalig naar 31080
+                # Oude v1/v2-instellingen met payload_port=8081 of 31080 migreren eenmalig naar 80
                 root2 = tk.Tk()
                 root2.withdraw()
                 gui2 = ToonRootGUI(root2)
@@ -404,7 +411,12 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     settings_file.write_text('{"payload_port": "8081"}', encoding="utf-8")
                     gui2.payload_port_var.set("8081")
                     gui2._load_settings()
-                    self.assertEqual(gui2.payload_port_var.get(), "31080")
+                    self.assertEqual(gui2.payload_port_var.get(), "80")
+
+                    settings_file.write_text('{"settings_version": 2, "payload_port": "31080"}', encoding="utf-8")
+                    gui2.payload_port_var.set("31080")
+                    gui2._load_settings()
+                    self.assertEqual(gui2.payload_port_var.get(), "80")
                 finally:
                     gui2._on_close()
 

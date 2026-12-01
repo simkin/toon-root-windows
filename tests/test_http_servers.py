@@ -68,6 +68,17 @@ class HttpServersTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("<Status>IN_SUPPLY</Status>", data.decode("utf-8"))
 
+        # 3b. Generieke Boxtalk (geen getFriendRequests) vóór GetUpgrade -> CheckFirmwareUpdate eenmalig; getFriendRequests blijft leeg
+        fr_xml = '<action class="request" commonname="eneco-001-999" requestid="13b"><u:getFriendRequests/></action>'
+        code, _, data = runtime.dispatch_service_center("POST", "/benchmark/friendRequest", fr_xml, "192.168.99.77")
+        self.assertEqual(code, 200)
+        self.assertEqual(data, b"")
+
+        bt_xml = '<action class="request" commonname="eneco-001-999" requestid="13c"><u:Ping/></action>'
+        code, _, data = runtime.dispatch_service_center("POST", "/hcb_config", bt_xml, "192.168.99.77")
+        self.assertEqual(code, 200)
+        self.assertIn("<Version>99.99.99</Version>", data.decode("utf-8"))
+
         # 4. GetUpgrade injection + firmware versie-logging (incl. waarschuwing bij 5.xx.100)
         upg_xml = (
             '<action class="request" uuid="eneco-001-999:hcb_config" commonname="eneco-001-999" requestid="14">'
@@ -80,11 +91,10 @@ class HttpServersTests(unittest.TestCase):
         self.assertTrue(any("ver=5.49.100" in line for line in logs))
         self.assertTrue(any("AWS IoT / testgroep" in line for line in logs))
 
-        # 5. Generic Boxtalk action -> CheckFirmwareUpdate
-        bt_xml = '<action class="request" commonname="eneco-001-999" requestid="15"><u:Ping/></action>'
+        # 5. Boxtalk ná GetUpgrade geeft leeg 200 OK zodat hcb_config niet opnieuw wordt onderbroken
         code, _, data = runtime.dispatch_service_center("POST", "/hcb_config", bt_xml, "192.168.99.77")
         self.assertEqual(code, 200)
-        self.assertIn("<Version>99.99.99</Version>", data.decode("utf-8"))
+        self.assertEqual(data, b"")
 
         # 6. Payload endpoint (CRLF -> LF en __PAYLOAD_BASE_URL__ substitutie)
         runtime.payload_cmd = f"#!/bin/sh\r\ncurl {PAYLOAD_BASE_URL_TOKEN}/assets/toon_apply_root.sh\r\n"

@@ -11,6 +11,7 @@ from toon_root.network_utils import (
     is_likely_virtual_ipv4,
     is_port_free,
     is_valid_ipv4,
+    parse_payload_port,
     parse_port,
     resolve_bind_ip,
     resolve_dns_bind_ip,
@@ -37,6 +38,12 @@ class NetworkUtilsTests(unittest.TestCase):
             parse_port("80", 1024, 65535)
         with self.assertRaises(ValueError):
             parse_port("70000", 1024, 65535)
+        self.assertEqual(parse_payload_port("80"), 80)
+        self.assertEqual(parse_payload_port("31080"), 31080)
+        with self.assertRaises(ValueError):
+            parse_payload_port("22")
+        with self.assertRaises(ValueError):
+            parse_payload_port("443")
 
     def test_validate_subnet_cidr_and_membership(self):
         iface, net = validate_subnet_cidr("192.168.99.1/24")

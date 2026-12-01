@@ -54,8 +54,8 @@ python -B toon_root_windows.py
 ## Hoe gebruik je het?
 
 ### Stap 1 — Controleer je laptop
-1. Kies bovenaan het IPv4-adres van de netwerkkaart waarmee je straks op hetzelfde netwerk zit als de Toon.
-2. Kijk de checklist na. Als de firewall of poort `53` een aandachtspunt geeft, staan onderaan directe knoppen om Windows Firewall open te zetten of te zien wat poort `53` bezet houdt (**DNS & Poort Hulp**).
+1. Kies bovenaan het IPv4-adres van de netwerkkaart waarmee je straks op hetzelfde netwerk zit als de Toon. De standaard Payload-poort is `80` (kortste `curl <ip>|sh`-injectie zonder `:poort`, met automatische fallback naar `31080` als poort `80` bezet is); **Upstream DNS** mag geen `127.0.0.1` of je eigen laptop-IP zijn (om een DNS-lus te voorkomen).
+2. Kijk de checklist na. Onderaan staan directe knoppen om **Windows Firewall Openzetten** uit te voeren of via **DNS & Poort Hulp** te zien wat poort `53` bezet houdt. Ook bij het starten van de servers controleert de tool nogmaals je firewallregels en kan hij ze via UAC direct voor je toevoegen.
 
 ### Stap 2 — Stel je Wi-Fi / DNS in
 Kies bovenaan één van de twee opties:
@@ -73,19 +73,22 @@ Kies bovenaan één van de twee opties:
 3. Verbind je Toon met het ingestelde Wi-Fi:
    - **Nog niet geactiveerde Toon (activatiewizard):** klik op *Activeren*, vul een willekeurige code van 10 tekens in (zo nodig herhalen), accepteer het scherm met lege instellingen, **wacht 10 seconden en haal even de stroom eraf**. Na herstart druk je rechtsboven op *Klaar*/*Finish*, en ga je naar **Instellingen → Software**.
    - **Al geactiveerde Toon:** ga op de Toon naar **Instellingen → Software** (of herstart eerst de Toon).
-4. Zodra de Toon `/payload.sh` heeft opgehaald, leest de tool live `http://<Toon-IP>/rsrc/log` uit in **Live Logs**. Daarna kun je direct inloggen via **`ssh root@<Toon-IP>`** (wachtwoord: `toon`) met de knoppen **Kopieer SSH** of **Open SSH**.
-5. Klik na afloop op **Stop Servers & Ruim Test-VLAN/Wi-Fi Op** zodat je router en Wi-Fi weer teruggaan naar de oude staat.
+4. Volg de voortgang in **Stap 3B**: de tool bewaakt automatisch elke fase (DNS, Service Center `:31080`, activatie/`GetUpgrade`, payload en script-afronding) en toont bij een blokkade zelf een begeleide melding met directe actieknoppen (*Windows Firewall Openzetten*, *Activatie & Netwerk Hulp*, *Controleer Router / DNS*, *Test Lokale Servers*), zonder dat je zelf *Live Logs* hoeft uit te pluizen. Voor handmatige uitleg staat daar ook **Activatie & Recovery Hulp**.
+5. Zodra de Toon `/payload.sh` heeft opgehaald, zie je de uitvoer-mijlpalen live op regel `5.` en in **Live Logs** (uitgelezen vanaf `http://<Toon-IP>/rsrc/log`). Daarna log je in via **`ssh root@<Toon-IP>`** (wachtwoord: `toon`) met **Kopieer SSH** of **Open SSH**.
+6. Klik na afloop op **Stop Servers & Ruim Test-VLAN/Wi-Fi Op** zodat je router en Wi-Fi weer teruggaan naar de oude staat.
 
 ---
 
 ## Als het niet meteen lukt
 
-- **Toon 2 op firmware `5.xx.100` reageert niet (AWS IoT-groep):**
-  Zet de Toon 2 eerst terug naar de ingebouwde recovery-firmware (`4.9.x`): houd de resetknop onderaan het scherm ingedrukt tijdens het opstarten, tik zodra het recovery-scherm verschijnt op het scherm, en blijf de resetknop vasthouden tot de melding komt dat de Toon over 3 seconden opnieuw opstart.
+- **Toon haalt na `GetUpgrade` de payload niet op (`4.x` vs `5.x` / `5.xx.100`):**
+  De tool probeert altijd eerst gewoon de `GetUpgrade`-injectie uit te voeren. Alleen als `/payload.sh` uitblijft, toont **Stap 3B** het advies dat bij jouw model en gedetecteerde firmware hoort:
+  - **Toon 2 (`nxt`) op `5.xx.100` (of blokkerende `5.x`):** zet de Toon 2 terug naar de ingebouwde recovery-firmware (`4.9.x`): houd de resetknop onderaan het scherm ingedrukt tijdens het opstarten, tik zodra het recovery-scherm verschijnt op het scherm, en blijf de resetknop vasthouden tot de melding komt dat de Toon over 3 seconden opnieuw opstart.
+  - **Toon 1 (`qb2`) op blokkerende firmware:** Toon 1 heeft geen `4.9.x` recovery-knop; als de injectie op `qb2` geblokkeerd wordt, is een alternatieve rootmethode zoals `ToonRooter` / SD-kaart nodig.
 - **Wel DNS-verzoek (`feed.hae.int`) / `GetUpgrade`, maar Toon haalt payload niet op of meldt *Service center niet bereikbaar*:**
-  - Gebruik als Payload-poort op Tab 1 standaard `31080` (zelfde poort als Service Center — voorkomt extra firewall- of travelrouter-blokkades).
-  - Zit er internet op je (travel)router? Haal de internet-/WAN-verbinding tijdelijk los of blokkeer `TCP/443` en `TCP/8883` voor de Toon op je router tot de payload is opgehaald (zodat OpenVPN/IoT niet tussendoor overneemt).
-  - Controleer of laptop en Toon in hetzelfde subnet zitten zonder *Client/AP Isolation* en test desnoods `http://<Laptop-IP>:31080/payload.sh` in de browser van een telefoon op hetzelfde Wi-Fi.
+  - Gebruik op Tab 1 standaard Payload-poort `80` (geeft de kortste injectie `7.;curl <ip>|sh;;` net als `root-toon.sh`) of probeer `31080` als een router/firewall poort `80` blokkeert.
+  - Gebruik je een travelrouter zoals een **GL.iNet Opal**: zet **DNS Rebinding Protection** UIT (*Network -> DNS*, anders blokkeert de router `feed.hae.int -> lokaal IP`), zet **AP / Client Isolation** UIT (geen Guest Wi-Fi), en haal tijdelijk **WAN / internet** los (of blokkeer `TCP/443` en `TCP/8883`) totdat de payload is binnengehaald.
+  - Maakt de Toon na meerdere pogingen helemaal geen contact meer? Haal de Toon **10 seconden van de stroom**, controleer of het **Laptop-IP** op Tab 1 en in de router-DNS nog gelijk zijn, en test desnoods `http://<Laptop-IP>/payload.sh` op een telefoon op hetzelfde Wi-Fi.
 - **Poort 53 (`UDP/53`) al in gebruik op Windows:**
   Vaak komt dat door *Internet Connection Sharing* (`SharedAccess`), WSL2/Hyper-V of een lokale DNS-tool (AdGuard, Tailscale). De app probeert automatisch specifiek op je gekozen laptop-IP te binden in plaats van `0.0.0.0:53`; lukt dat nog steeds niet, gebruik dan **DNS & Poort Hulp** op Tab 1.
 - **Toon kan de laptop niet bereiken:**
@@ -97,13 +100,14 @@ Kies bovenaan één van de twee opties:
 
 Alle benodigde root-scripts in deze repo zijn herschreven in POSIX `sh` voor BusyBox op de Toon (op basis van de community-documentatie):
 
-- [toon_root/dns_server.py](toon_root/dns_server.py) — kleine pure-Python UDP DNS-server (`feed.hae.int` → laptop-IP, AWS IoT → `0.0.0.0`, rest doorgestuurd).
-- [toon_root/http_servers.py](toon_root/http_servers.py) — fake Service Center (`31080`) + Payload/Asset-webserver (standaard gedeeld op `31080` of naar keuze een aparte TCP-poort). Zorgt ook voor Unix LF-regeleindes en transparante caching van `resources-<arch>-<versie>.zip` in `%USERPROFILE%\.toon_root_cache`.
+- [toon_root/dns_server.py](toon_root/dns_server.py) — kleine pure-Python UDP DNS-server (`feed.hae.int` → laptop-IP, AWS IoT → `0.0.0.0`, rest asynchroon doorgestuurd met lusbeveiliging).
+- [toon_root/protocol.py](toon_root/protocol.py) & [toon_root/http_servers.py](toon_root/http_servers.py) — fake Service Center (`31080`, JWT/Boxtalk/`GetUpgrade`/`RegisterQuby`) + Payload/Asset-webserver (standaard gedeeld op `31080`). Zorgt ook voor Unix LF-regeleindes en caching in `%USERPROFILE%\.toon_root_cache`.
+- [toon_root/network_utils.py](toon_root/network_utils.py), [toon_root/unifi_client.py](toon_root/unifi_client.py) & [toon_root/profile_store.py](toon_root/profile_store.py) — Windows-netwerk-/poort-/firewallchecks, UniFi Local/Cloud VLAN- en Wi-Fi-automatisering en DPAPI-profielopslag.
 - [toon_root/assets/toon_apply_root.sh](toon_root/assets/toon_apply_root.sh) — installeert vanaf je eigen laptop-server `dropbear` (voor Toon 1 `qb2` of Toon 2 `nxt`), zet wachtwoord `toon`, schakelt Quby-VPN en telemetrie uit, werkt `/etc/chrony.conf`, `/etc/hosts`, CA-certificaten en ToonStore bij, en installeert de helperdaemon.
 - [toon_root/assets/tsc_helper.sh](toon_root/assets/tsc_helper.sh) — beknopte `/usr/bin/tsc`-daemon voor `/tmp/tsc.command` (ToonStore installatie/verwijdering, Toon 2 sensoren naar `/qmf/www/tsc/sensors`, SSH-firewallbewaking).
 - De overige binaire/statische assets in [toon_root/assets/](toon_root/assets/) zijn de twee `dropbear_*.ipk`-pakketten, `toonstore.tar.gz` (`5.2.3`), `freetoon.tar.gz` (`1.0.9`), `retoon.tar.gz` (`1.0.18`) en `cacert.pem`.
 
-Voor het draaien van de unit tests:
+Voor het draaien van de **42 unit tests**:
 
 ```powershell
 python -B -m unittest discover -s tests -v

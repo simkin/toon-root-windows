@@ -34,6 +34,14 @@ def parse_port(value: str | int, min_port: int = 1, max_port: int = 65535) -> in
     return port
 
 
+def parse_payload_port(value: str | int) -> int:
+    """Parse payload-poort: staat poort 80 (kortste Toon-injectie) of 1024..65535 toe."""
+    port = parse_port(value, 1, 65535)
+    if port != 80 and port < 1024:
+        raise ValueError("Payload-poort moet 80 zijn of tussen 1024 en 65535 liggen.")
+    return port
+
+
 def validate_subnet_cidr(cidr: str) -> tuple[ipaddress.IPv4Interface, ipaddress.IPv4Network]:
     """Valideer een CIDR-subnet zoals '192.168.99.1/24' voor een VLAN-gateway + DHCP."""
     raw = (cidr or "").strip()

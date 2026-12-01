@@ -38,6 +38,7 @@ from toon_root.network_utils import (
     is_port_free,
     is_valid_ipv4,
     is_windows_admin,
+    parse_payload_port,
     parse_port,
     resolve_bind_ip,
     resolve_dns_bind_ip,
@@ -132,6 +133,7 @@ def build_payload_timeout_guidance(
     fw_ver: str,
     dpc_seen: bool,
     payload_url: str,
+    payload_port: int = 31080,
 ) -> tuple[str, str, tuple[str, ...]]:
     """Bepaal (level, message, actions) wanneer Toon na GetUpgrade geen payload ophaalt."""
     arch_norm = (fw_arch or "").strip().lower()
@@ -164,11 +166,18 @@ def build_payload_timeout_guidance(
         )
 
     if major_ver is not None and major_ver < 5:
+        port_hint = (
+            "• Payload-poort staat op 31080: zet Payload-poort op Tab 1 naar 80 voor de kortste curl-injectie (zonder ':31080'), "
+            "want sommige 4.9.x builds verwerken een lange poort-string in GetUpgrade niet."
+            if int(payload_port) != 80
+            else "• Klik op 'Windows Firewall Openzetten' (voor TCP/80) of pauzeer aparte antivirus-firewalls. "
+            "Wordt poort 80 toch geblokkeerd door router/PC? Zet Payload-poort op Tab 1 op 31080."
+        )
         return (
             "warn",
-            f"Toon draait al op {fw_tag} (<5.x), maar haalt de payload op {payload_url} na 15s nog niet op.\n"
-            "• Dit ligt vrijwel zeker aan netwerk of firewall: klik op 'Windows Firewall Openzetten' en pauzeer eventuele aparte antivirus-firewalls.\n"
-            "• Zet Client/AP Isolation op de router uit en haal bij internet op de router tijdelijk WAN los (of blokkeer TCP/443 & 8883).",
+            f"GetUpgrade op :31080 is ontvangen ({fw_tag}, <5.x), maar Toon haalde {payload_url} na 50s niet op.\n"
+            f"{port_hint}\n"
+            "• Tik op Toon op Instellingen -> Software. Reageert Toon niet meer? Haal Toon 10s van de stroom en zet op travelrouters (bijv. GL.iNet) AP Isolation + DNS Rebinding Protection UIT en haal WAN los.",
             ("fw", "router", "selftest"),
         )
 
@@ -193,9 +202,9 @@ def build_payload_timeout_guidance(
 
     return (
         "warn",
-        f"GetUpgrade verstuurd, maar de Toon haalt de payload op {payload_url} na 15s nog niet op.\n"
+        f"GetUpgrade verstuurd, maar de Toon haalt de payload op {payload_url} na 50s nog niet op.\n"
         "• Klik op 'Windows Firewall Openzetten' en schakel een eventuele aparte antivirus-firewall tijdelijk uit.\n"
-        "• Zet Client/AP Isolation op de router uit en haal bij internet op de router tijdelijk WAN los (of blokkeer TCP/443 & 8883).",
+        "• Zet Client/AP Isolation en DNS Rebinding Protection op de router uit en haal bij internet op de router tijdelijk WAN los.",
         ("fw", "router", "recovery"),
     )
 
@@ -259,10 +268,11 @@ def run_local_self_test(
             headers=headers,
             timeout=2.0,
         )
+        expected_inject = f"curl {laptop_ip}|sh" if int(payload_port) == 80 else f"curl {laptop_ip}:{int(payload_port)}|sh"
         if (
             r_upg.status_code == 200
             and "<DoUpgrade>true</DoUpgrade>" in r_upg.text
-            and f"curl {laptop_ip}:{payload_port}|sh" in r_upg.text
+            and expected_inject in r_upg.text
         ):
             results.append((True, f"Service Center {sc_host}:{sc_port} GetUpgrade injectie OK"))
         else:
@@ -637,7 +647,7 @@ class ToonRootGUI:
         self.notebook.add(tab, text="1. Preflight & Laptop-IP")
 
         intro = (
-            "Doel: Controleer of deze Windows-laptop klaar is om DNS (:53), Service Center (:31080) en Payload (standaard :31080) voor Toon 1 & Toon 2 te draaien.\n"
+            "Doel: Controleer of deze Windows-laptop klaar is om DNS (:53), Service Center (:31080) en Payload (standaard :80 of :31080) voor Toon 1 & Toon 2 te draaien.\n"
             "• Gebruik Stap 2 voor automatisch VLAN/Wi-Fi op UniFi (lokaal of Cloud), of voor handmatige instructies op elke andere router."
         )
         ttk.Label(tab, text=intro, foreground="#1e293b", justify="left").pack(anchor="w", pady=(0, 8))
@@ -667,14 +677,14 @@ class ToonRootGUI:
         ttk.Label(ip_frame, text="Payload-poort:", style="Card.TLabel").grid(
             row=0, column=5, sticky="w", padx=(16, 4), pady=4
         )
-        self.payload_port_var = tk.StringVar(value="31080")
+        self.payload_port_var = tk.StringVar(value="80")
         ttk.Entry(ip_frame, textvariable=self.payload_port_var, width=8).grid(
             row=0, column=6, sticky="w", padx=4, pady=4
         )
         self.auto_payload_port_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             ip_frame,
-            text="Kies automatisch vrije aparte payload-poort indien bezet (31080 = zelfde poort als Service Center, aanbevolen)",
+            text="Kies automatisch 31080 (of vrije poort) indien payload-poort bezet is (80 = kortste injectie, aanbevolen)",
             variable=self.auto_payload_port_var,
             style="Card.TCheckbutton",
         ).grid(row=1, column=0, columnspan=5, sticky="w", padx=4, pady=(2, 0))
@@ -1691,10 +1701,24 @@ class ToonRootGUI:
     def _pick_free_payload_port(self) -> None:
         selected_ip = self.ip_var.get().strip()
         try:
-            start_port = parse_port(self.payload_port_var.get(), 1024, 65535)
+            start_port = parse_payload_port(self.payload_port_var.get())
         except ValueError:
-            start_port = 31080
-        if start_port == 31080:
+            start_port = 80
+        if start_port == 80:
+            ok31080, bind31080, _ = resolve_bind_ip(31080, "tcp", selected_ip)
+            if ok31080:
+                self.payload_port_var.set("31080")
+                self.set_status(f"Gedeelde Service Center-poort gekozen als payload-poort: TCP/31080 ({bind31080})")
+                self._run_preflight_checks()
+                return
+            start_port = 8081
+        elif start_port == 31080:
+            ok80, bind80, _ = resolve_bind_ip(80, "tcp", selected_ip)
+            if ok80:
+                self.payload_port_var.set("80")
+                self.set_status(f"Poort 80 gekozen als payload-poort ({bind80})")
+                self._run_preflight_checks()
+                return
             start_port = 8081
         found = find_free_port(start_port, "tcp", preferred_ip=selected_ip)
         if found is None:
@@ -1768,9 +1792,9 @@ class ToonRootGUI:
         ok53, bind_host, msg53 = resolve_dns_bind_ip(selected_ip)
         ok31080, _, msg31080 = resolve_bind_ip(31080, "tcp", selected_ip)
         try:
-            pl_port = parse_port(self.payload_port_var.get(), 1024, 65535)
+            pl_port = parse_payload_port(self.payload_port_var.get())
         except ValueError:
-            pl_port = 31080
+            pl_port = 80
         if pl_port == 31080:
             okpl, msgpl = ok31080, f"gedeeld met Service Center (TCP/31080)"
         else:
@@ -1788,8 +1812,8 @@ class ToonRootGUI:
                     "ALLES IN ORDE (met slimme uitwijkroute)\n"
                     f"• Een andere Windows-dienst gebruikt alle adressen tegelijk (0.0.0.0:53), maar deze app "
                     f"kan poort 53 wél exclusief openen op jouw gekozen Laptop-IP ({bind_host}).\n"
-                    "• Ook poort 31080 en {pl_port} zijn beschikbaar. Je kunt dus gewoon doorgaan!"
-                ).format(pl_port=pl_port)
+                    f"• Ook poort 31080 en {pl_port} zijn beschikbaar. Je kunt dus gewoon doorgaan!"
+                )
         elif not is_admin and not ok53 and "toegang geweigerd" in msg53.lower():
             verdict = (
                 "ACTIE NODIG: Beheerdersrechten (Administrator) vereist\n"
@@ -1898,9 +1922,9 @@ class ToonRootGUI:
                 messagebox.showinfo("Alleen Windows", "Windows Firewall-regels zijn alleen van toepassing op Windows.")
             return _finish(True)
         try:
-            pl_port = parse_port(self.payload_port_var.get(), 1024, 65535)
+            pl_port = parse_payload_port(self.payload_port_var.get())
         except ValueError:
-            pl_port = 31080
+            pl_port = 80
 
         if ask_confirm and not messagebox.askyesno(
             "Windows Firewall-regels toevoegen",
@@ -2048,9 +2072,9 @@ class ToonRootGUI:
         laptop_ip = self.ip_var.get().strip() or "<LAPTOP_IP_UIT_STAP_1>"
         gw_ip = self._detected_gateway or "192.168.1.1"
         try:
-            pl_port = parse_port(self.payload_port_var.get(), 1024, 65535)
+            pl_port = parse_payload_port(self.payload_port_var.get())
         except ValueError:
-            pl_port = 31080
+            pl_port = 80
 
         self.btn_open_router.configure(state="normal" if self._detected_gateway else "disabled")
 
@@ -2105,10 +2129,14 @@ class ToonRootGUI:
                 "• Niet-geactiveerde Toon (activatiewizard / na recovery): vul een willekeurige 10-teken code in -> accepteer lege instellingen -> "
                 "wacht 10 sec en haal de stroom eraf (herstart) -> klik daarna op Klaar/Finish -> ga naar Instellingen -> Software.\n"
                 "• Toon 2 op firmware 5.xx.100 zonder reactie: voer factory recovery terug naar 4.9.x uit (houd resetknop onderaan scherm ingedrukt tijdens opstarten, tik op scherm en blijf resetknop vasthouden tot herstart).\n"
-                "• Travelrouter / internet op router / blijft hangen bij stap 3B (4) met 'Service center niet bereikbaar': "
-                "haal tijdelijk het internet (WAN) van de travelrouter af óf blokkeer TCP/443 (VPN) en TCP/8883 (MQTT) voor de Toon op je router totdat de payload is binnengehaald. "
-                "Controleer ook dat Windows het nieuwe Wi-Fi niet blokkeert (Openbaar netwerk) en test desnoods http://"
-                f"{laptop_ip}:{pl_port}/payload.sh vanaf je telefoon op hetzelfde Wi-Fi.\n\n",
+                "• Travelrouter (bijv. GL.iNet Opal) / internet op router:\n"
+                "  1) Zet 'DNS Rebinding Protection' UIT (bij GL.iNet onder Network -> DNS), anders blokkeert de router feed.hae.int -> lokaal laptop-IP.\n"
+                "  2) Zet 'AP / Client Isolation' UIT en gebruik het normale 2.4 GHz Wi-Fi (geen Guest Wi-Fi).\n"
+                "  3) Haal tijdelijk het internet (WAN) van de router af óf blokkeer TCP/443 & 8883 voor de Toon op je router totdat de payload is binnengehaald.\n"
+                "• Maakt de Toon na meerdere pogingen helemaal geen contact meer? Haal de Toon 10 sec van de stroom, controleer of je Laptop-IP op Tab 1 nog klopt in de router-DNS, "
+                "test desnoods http://"
+                + (f"{laptop_ip}/payload.sh" if pl_port == 80 else f"{laptop_ip}:{pl_port}/payload.sh")
+                + " vanaf je telefoon op hetzelfde Wi-Fi en ga op Toon opnieuw naar Instellingen -> Software.\n\n",
             ),
             ("heading", "5. Afronden & Opruimen na het rooten\n"),
             (
@@ -2257,7 +2285,7 @@ class ToonRootGUI:
 
             laptop_ip = rt.laptop_ip
             pl_port = rt.bound_payload_port or rt.payload_port
-            payload_url = f"http://{laptop_ip}:{pl_port}/payload.sh"
+            payload_url = f"http://{laptop_ip}/payload.sh" if int(pl_port) == 80 else f"http://{laptop_ip}:{pl_port}/payload.sh"
 
             if stage == "dns" and not self._stage_state["dns"]:
                 self._show_live_alert(
@@ -2299,6 +2327,21 @@ class ToonRootGUI:
                 self.set_status("Service Center verbonden — ga op de Toon naar Instellingen -> Software.")
                 return
 
+            if stage == "payload_wait" and not rt.payload_delivered:
+                fw_ver = rt.detected_ver or ""
+                fw_arch = rt.detected_arch or ""
+                fw_tag = " ".join(p for p in (fw_arch, fw_ver) if p)
+                self._show_live_alert(
+                    f"GetUpgrade ({fw_tag or 'Toon'}) is verstuurd — wacht nog even (op 4.9.x/5.x kan ophalen tot ~60s duren).\n"
+                    "• Zit je nog niet op het Software-scherm? Tik op de Toon op: Menu -> Instellingen -> Software.\n"
+                    "• Zie je een update-melding op het scherm, laat de Toon dan rustig doorgaan.",
+                    level="info",
+                    actions=("recovery",) if fw_arch.lower() != "qb2" else (),
+                )
+                self.set_status(f"Wacht op payload-ophalen ({fw_tag or 'Toon'}) — tot ~60s...")
+                self._schedule_stage_watchdog("payload", delay_ms=35000)
+                return
+
             if stage == "payload" and not rt.payload_delivered:
                 fw_ver = rt.detected_ver or ""
                 fw_arch = rt.detected_arch or ""
@@ -2319,6 +2362,7 @@ class ToonRootGUI:
                     fw_ver,
                     rt.dpc_subscriptions_seen,
                     payload_url,
+                    payload_port=pl_port,
                 )
 
                 self._show_live_alert(alert_msg, level=alert_lvl, actions=alert_actions)
@@ -2328,13 +2372,16 @@ class ToonRootGUI:
                 self._append_log(
                     "DIAGNOSE STAP 3B (4): GetUpgrade is naar de Toon gestuurd"
                     + (f" (firmware={fw_tag})" if fw_tag else "")
-                    + ", maar er kwam binnen 15s geen payload-verzoek binnen."
+                    + ", maar er kwam geen payload-verzoek binnen."
                 )
 
         self._payload_watchdog_id = self.root.after(delay_ms, _on_timeout)
 
-    def _schedule_payload_watchdog(self, delay_ms: int = 15000) -> None:
-        self._schedule_stage_watchdog("payload", delay_ms=delay_ms)
+    def _schedule_payload_watchdog(self, delay_ms: int | None = None) -> None:
+        if delay_ms is not None:
+            self._schedule_stage_watchdog("payload", delay_ms=delay_ms)
+        else:
+            self._schedule_stage_watchdog("payload_wait", delay_ms=15000)
 
     def _reset_live_checks(self) -> None:
         self._cancel_payload_watchdog()
@@ -2579,12 +2626,12 @@ class ToonRootGUI:
                 entries.append(("err", f"[FOUT] Service Center-poort: {msg31080}\n"))
 
         try:
-            p_port = parse_port(self.payload_port_var.get(), 1024, 65535)
+            p_port = parse_payload_port(self.payload_port_var.get())
             if self.toon_runtime and self.toon_runtime.bound_payload_port == p_port:
                 entries.append(("ok", f"[OK] Payload-poort TCP/{p_port} is actief in deze app ({self.toon_runtime.payload_listen_ip}).\n"))
             elif p_port == 31080:
                 if ok31080:
-                    entries.append(("ok", "[OK] Payload-poort: deelt TCP/31080 met Service Center (aanbevolen).\n"))
+                    entries.append(("ok", "[OK] Payload-poort: deelt TCP/31080 met Service Center.\n"))
                 else:
                     has_error = True
                     entries.append(("err", f"[FOUT] Payload-poort (31080): {msg31080}\n"))
@@ -2593,13 +2640,16 @@ class ToonRootGUI:
                 if okpl:
                     entries.append(("ok", f"[OK] Payload-poort: {msgpl}\n"))
                 elif self.auto_payload_port_var.get():
-                    found_pl = find_free_port(p_port + 1, "tcp", preferred_ip=selected_ip)
-                    if found_pl:
+                    fallback_port = 31080 if ok31080 else None
+                    if fallback_port is None:
+                        found_pl = find_free_port(8081 if p_port == 80 else p_port + 1, "tcp", preferred_ip=selected_ip)
+                        fallback_port = found_pl[0] if found_pl else None
+                    if fallback_port is not None:
                         has_warn = True
                         entries.append(
                             (
                                 "warn",
-                                f"[LET OP] Payload-poort TCP/{p_port} is bezet — bij starten wordt automatisch TCP/{found_pl[0]} gekozen (en in het Toon-script gebruikt).\n",
+                                f"[LET OP] Payload-poort TCP/{p_port} is bezet — bij starten wordt automatisch TCP/{fallback_port} gekozen (en in het Toon-script gebruikt).\n",
                             )
                         )
                     else:
@@ -2609,7 +2659,7 @@ class ToonRootGUI:
                     has_error = True
                     entries.append(("err", f"[FOUT] Payload-poort: {msgpl}\n"))
         except ValueError as exc:
-            p_port = 31080
+            p_port = 80
             has_error = True
             entries.append(("err", f"[FOUT] Payload-poort: {exc}\n"))
 
@@ -2630,7 +2680,7 @@ class ToonRootGUI:
             (
                 "info",
                 "\nOpmerking poorten: Toon-firmware vereist vast UDP/53 en TCP/31080. "
-                "De Payload-poort staat standaard óók op 31080 (één poort = minder firewall-/routerblokkades) maar kan indien gewenst naar een aparte vrije poort uitwijken.",
+                "De Payload-poort staat standaard op 80 (kortste Toon-injectie zonder ':poort', automatisch fallback naar 31080 indien bezet).",
             )
         )
 
@@ -2980,10 +3030,10 @@ class ToonRootGUI:
             "  4) Laat daarna pas los — de Toon staat nu op 4.9.x en kan worden geactiveerd & geroot.\n\n"
         )
         common_bottom = (
-            "4. Blijft hangen bij ophalen payload / 'Service center niet bereikbaar'\n"
-            "• Gebruik op Tab 1 bij voorkeur Payload-poort 31080 (zelfde poort als Service Center).\n"
-            "• Haal bij internet op een (travel)router tijdelijk de WAN-kabel los of blokkeer TCP/443 en TCP/8883.\n"
-            "• Controleer Windows Firewall (Openbaar netwerk) en zet Client/AP Isolation op het Wi-Fi uit.\n\n"
+            "4. Blijft hangen bij ophalen payload / travelrouter (o.a. GL.iNet Opal) / geen contact meer\n"
+            "• Gebruik op Tab 1 Payload-poort 80 (kortste injectie) of 31080 als poort 80 wordt geblokkeerd.\n"
+            "• Travelrouter (GL.iNet / OpenWrt): zet 'DNS Rebinding Protection' UIT (Network -> DNS), zet 'AP / Client Isolation' UIT, gebruik geen Guest Wi-Fi en haal WAN/internet los.\n"
+            "• Maakt de Toon na proberen helemaal geen contact meer? Haal de Toon 10 sec van de stroom, controleer of je Laptop-IP op Tab 1 en in de router-DNS nog gelijk zijn, en klik daarna op Instellingen -> Software.\n\n"
             "5. Na het rooten (SSH)\n"
             "• Gebruikersnaam: root  |  Wachtwoord: toon\n"
         )
@@ -3964,7 +4014,7 @@ class ToonRootGUI:
             self.notebook.select(0)
             return
         try:
-            payload_port = parse_port(self.payload_port_var.get(), 1024, 65535)
+            payload_port = parse_payload_port(self.payload_port_var.get())
         except ValueError as exc:
             messagebox.showerror("Ongeldige poort", str(exc))
             self.notebook.select(0)
@@ -4013,15 +4063,24 @@ class ToonRootGUI:
             okpl, pl_bind_ip, msgpl = resolve_bind_ip(payload_port, "tcp", laptop_ip)
 
         if not okpl and self.auto_payload_port_var.get() and payload_port != 31080:
-            found_pl = find_free_port(payload_port + 1, "tcp", preferred_ip=laptop_ip)
-            if found_pl is not None:
+            if ok31080:
                 old_port = payload_port
-                payload_port, pl_bind_ip = found_pl
+                payload_port, pl_bind_ip = 31080, sc_bind_ip
                 okpl = True
-                self.payload_port_var.set(str(payload_port))
+                self.payload_port_var.set("31080")
                 self._append_log(
-                    f"Payload-poort {old_port} was bezet -> automatisch gekozen: {payload_port} ({pl_bind_ip})"
+                    f"Payload-poort {old_port} was bezet -> valt automatisch terug op gedeelde Service Center-poort 31080 ({pl_bind_ip})"
                 )
+            else:
+                found_pl = find_free_port(8081 if payload_port == 80 else payload_port + 1, "tcp", preferred_ip=laptop_ip)
+                if found_pl is not None:
+                    old_port = payload_port
+                    payload_port, pl_bind_ip = found_pl
+                    okpl = True
+                    self.payload_port_var.set(str(payload_port))
+                    self._append_log(
+                        f"Payload-poort {old_port} was bezet -> automatisch gekozen: {payload_port} ({pl_bind_ip})"
+                    )
 
         if not (ok53 and ok31080 and okpl):
             self._run_preflight_checks()
@@ -4214,8 +4273,8 @@ class ToonRootGUI:
                 val = data.get(key)
                 if isinstance(val, str) and val.strip():
                     var.set(val.strip())
-            if data.get("settings_version", 1) < 2 and self.payload_port_var.get().strip() == "8081":
-                self.payload_port_var.set("31080")
+            if data.get("settings_version", 1) < 3 and self.payload_port_var.get().strip() in ("8081", "31080"):
+                self.payload_port_var.set("80")
             if isinstance(data.get("auto_save_key"), bool):
                 self.auto_save_key_var.set(data["auto_save_key"])
             if data.get("router_mode") in ("unifi", "manual"):
@@ -4392,7 +4451,7 @@ class ToonRootGUI:
     def _save_settings(self) -> None:
         """Sla niet-geheime UI-instellingen op (zonder API-key of Wi-Fi wachtwoord)."""
         data = {
-            "settings_version": 2,
+            "settings_version": 3,
             "upstream_dns": self.upstream_dns_var.get().strip(),
             "payload_port": self.payload_port_var.get().strip(),
             "unifi_url": self.unifi_url_var.get().strip(),
