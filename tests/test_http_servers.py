@@ -124,6 +124,11 @@ class HttpServersTests(unittest.TestCase):
         self.assertIn("http://192.168.99.10:8081/assets/toon_apply_root.sh", rendered)
         self.assertTrue(runtime.payload_delivered)
 
+        rt_p80.payload_cmd = f"#!/bin/sh\ncurl {PAYLOAD_BASE_URL_TOKEN}/assets/toon_apply_root.sh\n"
+        code_p11, _, data_p11 = rt_p80.dispatch_payload("/payload.sh", "192.168.8.171")
+        self.assertEqual(code_p11, 200)
+        self.assertIn("http://1.0.0.1/assets/toon_apply_root.sh", data_p11.decode("utf-8"))
+
         # 7. Gebundelde assets (dropbear, toon_apply_root.sh, tsc_helper.sh, toonstore, cacert) en path-traversal blokkade
         asset_bytes: dict[str, bytes] = {}
         for asset_name in BUNDLED_ASSETS:

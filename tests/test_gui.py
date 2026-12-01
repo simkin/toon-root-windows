@@ -308,11 +308,23 @@ class GuiAndSelfTestTests(unittest.TestCase):
 
                     # toon_apply_root.sh gebruikt valide iptables-restore regels, pauzeert happ_scsync en installeert ToonStore op nxt
                     apply_sh = (Path(__file__).resolve().parents[1] / "toon_root" / "assets" / "toon_apply_root.sh").read_text(encoding="utf-8")
-                    self.assertIn("-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT", apply_sh)
+                    self.assertIn("-A INPUT -p tcp -m tcp --dport ", apply_sh)
+                    self.assertIn("--dport ${PORT} -j ACCEPT", apply_sh)
                     self.assertNotIn("-I INPUT -j ACCEPT", apply_sh)
                     self.assertIn("killall -STOP happ_scsync", apply_sh)
+                    self.assertIn("--force-depends", apply_sh)
+                    self.assertIn("NO_START=0", apply_sh)
                     self.assertIn('"$ARCH" = "nxt"', apply_sh)
                     self.assertNotIn("sed -n -r", apply_sh)
+
+                    # Tab 3 overzichtsbalk reflecteert veilige en risicovolle instellingen direct
+                    self.assertIn("Poort=80", gui.exec_summary_var.get())
+                    gui.payload_port_var.set("31080")
+                    gui._update_exec_summary()
+                    self.assertIn("LET OP", gui.exec_summary_var.get())
+                    self.assertIn("poort != 80", gui.exec_summary_var.get())
+                    gui.payload_port_var.set("80")
+                    gui._update_exec_summary()
                     self.assertEqual(str(gui.btn_copy_ssh.cget("state")), "normal")
                     self.assertEqual(str(gui.btn_open_ssh.cget("state")), "normal")
 

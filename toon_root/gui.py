@@ -716,17 +716,19 @@ class ToonRootGUI:
             row=0, column=3, sticky="w", padx=(16, 4), pady=4
         )
         self.upstream_dns_var = tk.StringVar(value="1.1.1.1")
-        ttk.Entry(ip_frame, textvariable=self.upstream_dns_var, width=15).grid(
-            row=0, column=4, sticky="w", padx=4, pady=4
-        )
+        upstream_entry = ttk.Entry(ip_frame, textvariable=self.upstream_dns_var, width=15)
+        upstream_entry.grid(row=0, column=4, sticky="w", padx=4, pady=4)
+        upstream_entry.bind("<FocusOut>", lambda _e: self._run_preflight_checks())
+        upstream_entry.bind("<Return>", lambda _e: self._run_preflight_checks(user_initiated=True))
 
         ttk.Label(ip_frame, text="Payload-poort:", style="Card.TLabel").grid(
             row=0, column=5, sticky="w", padx=(16, 4), pady=4
         )
         self.payload_port_var = tk.StringVar(value="80")
-        ttk.Entry(ip_frame, textvariable=self.payload_port_var, width=8).grid(
-            row=0, column=6, sticky="w", padx=4, pady=4
-        )
+        port_entry = ttk.Entry(ip_frame, textvariable=self.payload_port_var, width=8)
+        port_entry.grid(row=0, column=6, sticky="w", padx=4, pady=4)
+        port_entry.bind("<FocusOut>", lambda _e: self._run_preflight_checks())
+        port_entry.bind("<Return>", lambda _e: self._run_preflight_checks(user_initiated=True))
         self.auto_payload_port_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             ip_frame,
@@ -1228,8 +1230,11 @@ class ToonRootGUI:
         )
         ctrl_box.pack(fill="x", pady=(0, 5))
 
+        ctrl_top = ttk.Frame(ctrl_box, style="Card.TFrame")
+        ctrl_top.pack(fill="x")
+
         self.btn_start = ttk.Button(
-            ctrl_box,
+            ctrl_top,
             text="Start DNS + 31080/Payload",
             command=self.start_services,
             style="Primary.TButton",
@@ -1237,7 +1242,7 @@ class ToonRootGUI:
         self.btn_start.pack(side="left")
 
         self.btn_selftest = ttk.Button(
-            ctrl_box,
+            ctrl_top,
             text="Zelftest Servers",
             command=self._run_selftest,
             state="disabled",
@@ -1245,13 +1250,26 @@ class ToonRootGUI:
         self.btn_selftest.pack(side="left", padx=(8, 0))
 
         self.btn_stop = ttk.Button(
-            ctrl_box,
+            ctrl_top,
             text="Stop Alles",
             command=self.stop_services,
             state="disabled",
             style="Danger.TButton",
         )
         self.btn_stop.pack(side="right")
+
+        self.exec_summary_var = tk.StringVar(value="")
+        self.exec_summary_label = tk.Label(
+            ctrl_box,
+            textvariable=self.exec_summary_var,
+            anchor="w",
+            bg="#f0fdf4",
+            fg="#166534",
+            font=("Segoe UI", 8, "bold"),
+            padx=6,
+            pady=3,
+        )
+        self.exec_summary_label.pack(fill="x", pady=(4, 0))
 
         live_box = ttk.LabelFrame(tab, text="Stap 3B: Live Toon Voortgang (automatisch bijgewerkt)", padding=(8, 6))
         live_box.pack(fill="x", pady=(0, 5))
@@ -2721,6 +2739,15 @@ class ToonRootGUI:
                 okpl, pl_bind_ip, msgpl = resolve_bind_ip(p_port, "tcp", selected_ip)
                 if okpl:
                     entries.append(("ok", f"[OK] Payload-poort: {msgpl}\n"))
+                    if p_port != 80:
+                        has_warn = True
+                        entries.append(
+                            (
+                                "warn",
+                                f"[LET OP] Payload-poort staat op {p_port} i.p.v. 80: <Ver>-string wordt >16 tekens. "
+                                "Zet op 80 voor maximale compatibiliteit (zeker op Toon 4.9.x).\n",
+                            )
+                        )
                 elif self.auto_payload_port_var.get():
                     fallback_port = 31080 if ok31080 else None
                     if fallback_port is None:
@@ -2755,7 +2782,8 @@ class ToonRootGUI:
             entries.append(
                 (
                     "warn",
-                    f"[LET OP] Windows Firewall: {', '.join(fw_issues)}. Klik hieronder op 'Windows Firewall Openzetten'.\n",
+                    f"[LET OP] Windows Firewall: {', '.join(fw_issues)} "
+                    "(geen harde blokkade om te starten, maar zonder poort-regel kan Windows Firewall de Toon tegenhouden — klik 1x op 'Windows Firewall Openzetten' of kies 'Ja' bij Starten).\n",
                 )
             )
 
@@ -2797,6 +2825,8 @@ class ToonRootGUI:
             self._set_step_state("preflight", "done")
             if user_initiated:
                 self.set_status(f"Controle ({checked_at}): alle preflight checks zijn groen!")
+
+        self._update_exec_summary()
 
     def _update_extra_app_versions_label(self) -> None:
         prefer = bool(self.prefer_latest_extra_var.get())
@@ -3002,6 +3032,35 @@ class ToonRootGUI:
             self.toon_runtime.update_payload_cmd(raw.strip())
             if announce:
                 self._append_log("Actieve payload op draaiende Payload-server direct bijgewerkt.")
+        self._update_exec_summary()
+
+    def _update_exec_summary(self) -> None:
+        if not hasattr(self, "exec_summary_var"):
+            return
+        ip_txt = self.ip_var.get().strip() or "(geen IP)"
+        port_txt = self.payload_port_var.get().strip() or "80"
+        host_mode = "1.1 (1.0.0.1)" if self.use_1_1_inject_var.get() else "r.t (DNS)"
+        mode_short = (self.payload_mode_var.get() or "").replace("Actieve payload: ", "").split(" (", 1)[0]
+        notes: list[str] = []
+        if is_valid_ipv4(ip_txt) and is_likely_virtual_ipv4(ip_txt):
+            notes.append("virtueel IP")
+        if port_txt != "80":
+            notes.append("poort != 80 (>16 tekens)")
+        if self.use_1_1_inject_var.get():
+            notes.append("1.1 vereist route")
+        if "TEST-PAYLOAD" in mode_short:
+            notes.append("alleen testmelding")
+
+        if notes:
+            self.exec_summary_var.set(
+                f"Overzicht: Laptop={ip_txt} | Host={host_mode} | Poort={port_txt} | Payload={mode_short}  — LET OP: {', '.join(notes)}"
+            )
+            self.exec_summary_label.configure(bg="#fef3c7", fg="#92400e")
+        else:
+            self.exec_summary_var.set(
+                f"Klaar om te starten: Laptop={ip_txt} | Host=r.t (16 tekens) | Poort=80 | Payload={mode_short}"
+            )
+            self.exec_summary_label.configure(bg="#f0fdf4", fg="#166534")
 
     def _load_payload_file(self) -> None:
         path = filedialog.askopenfilename(title="Kies payload-script")
@@ -4408,6 +4467,36 @@ class ToonRootGUI:
             self.notebook.select(2)
             return
 
+        if is_likely_virtual_ipv4(laptop_ip):
+            if not messagebox.askyesno(
+                "Virtuele netwerkadapter gekozen?",
+                f"Het gekozen Laptop-IP ({laptop_ip}) lijkt op een virtuele adapter (Docker / WSL / Hyper-V / APIPA).\n\n"
+                "De Toon kan meestal geen verbinding maken met een virtueel IP. Kies op Tab 1 bij voorkeur je Wi-Fi- of LAN-IP.\n\n"
+                "Toch doorgaan met dit IP?",
+            ):
+                self.notebook.select(0)
+                return
+
+        if self.use_1_1_inject_var.get():
+            if not messagebox.askyesno(
+                "Klassieke '1.1' modus actief",
+                "Op Tab 1 staat het vinkje voor '1.1' (1.0.0.1) aan.\n\n"
+                "Dit werkt NIET achter een normale router, UniFi of GL.iNet Opal zonder handmatige static route voor 1.0.0.1 -> laptop.\n\n"
+                "Toch starten met '1.1'? (Kies 'Nee' om terug te gaan naar Tab 1)",
+            ):
+                self.notebook.select(0)
+                return
+
+        if payload_port != 80:
+            if not messagebox.askyesno(
+                f"Payload-poort {payload_port} i.p.v. 80",
+                f"Payload-poort staat op {payload_port} in plaats van 80.\n"
+                "Daardoor wordt de <Ver>-string langer dan 16 tekens, wat op Toon 4.9.x firmware vaak mislukt.\n\n"
+                f"Toch starten met poort {payload_port}?",
+            ):
+                self.notebook.select(0)
+                return
+
         if (self.created_network_id or self.created_wifi_id or self.modified_wifi_snapshot) and not is_ip_in_subnet(laptop_ip, subnet_cidr):
             proceed = messagebox.askyesno(
                 "Laptop-IP buiten test-VLAN",
@@ -4538,6 +4627,33 @@ class ToonRootGUI:
                     if payload_port == 31080
                     else f"UDP/53, TCP/31080 en TCP/{payload_port}"
                 )
+
+                def _on_fw_ready(fw_applied: bool) -> None:
+                    if self._is_closing:
+                        return
+                    if fw_applied:
+                        _finish_start()
+                        return
+                    self.btn_start.configure(state="normal")
+                    if messagebox.askyesno(
+                        "Firewall niet bijgewerkt",
+                        "De Windows Firewall-regels zijn nog niet volledig toegevoegd.\n\n"
+                        "Toch doorgaan met het starten van de servers?",
+                    ):
+                        _finish_start()
+
+                if is_windows_admin():
+                    self._append_log(
+                        f"Windows Firewall bijwerken voor {fw_ports_desc} ({'; '.join(fw_issues)})..."
+                    )
+                    self.btn_start.configure(state="disabled")
+                    self._add_firewall_rules(
+                        ask_confirm=False,
+                        refresh_after=False,
+                        on_complete=_on_fw_ready,
+                    )
+                    return
+
                 add_fw = messagebox.askyesno(
                     "Windows Firewall-regels ontbreken",
                     f"Controles zagen firewall-aandachtspunt(en):\n- "
@@ -4547,21 +4663,6 @@ class ToonRootGUI:
                 )
                 if add_fw:
                     self.btn_start.configure(state="disabled")
-
-                    def _on_fw_ready(fw_applied: bool) -> None:
-                        if self._is_closing:
-                            return
-                        if fw_applied:
-                            _finish_start()
-                            return
-                        self.btn_start.configure(state="normal")
-                        if messagebox.askyesno(
-                            "Firewall niet bijgewerkt",
-                            "De Windows Firewall-regels zijn nog niet volledig toegevoegd.\n\n"
-                            "Toch doorgaan met het starten van de servers?",
-                        ):
-                            _finish_start()
-
                     self._add_firewall_rules(
                         ask_confirm=False,
                         refresh_after=False,

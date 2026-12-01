@@ -10,6 +10,7 @@ AUTO_SWITCH_UI="${3:-0}"
 ROOT_PASS_HASH="FTR0zlZvsHEF2" # crypt hash for password 'toon'
 
 log_msg() {
+    mkdir -p /qmf/www/rsrc 2>/dev/null || true
     printf '%s\n' "$1" >> "$LOG_FILE"
 }
 
@@ -41,13 +42,15 @@ patch_iptables_conf() {
     CONF="/etc/default/iptables.conf"
     [ -f "$CONF" ] || return 0
     sed -i 's/^#-A/-A/' "$CONF" >> "$LOG_FILE" 2>&1
-    if ! grep -q -- "--dport 22 -j ACCEPT" "$CONF" 2>/dev/null; then
-        if grep -q -- "-A INPUT -j HCB-INPUT" "$CONF" 2>/dev/null; then
-            awk '/-A INPUT -j HCB-INPUT/ && !done { print "-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT"; print "-A INPUT -p tcp -m tcp --dport 80 -j ACCEPT"; done=1 } { print }' "$CONF" > "${CONF}.tmp" && mv -f "${CONF}.tmp" "$CONF"
-        else
-            printf '%s\n%s\n' '-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT' '-A INPUT -p tcp -m tcp --dport 80 -j ACCEPT' >> "$CONF"
+    for PORT in 22 80; do
+        if ! grep -q -- "--dport ${PORT} -j ACCEPT" "$CONF" 2>/dev/null; then
+            if grep -q -- "-A INPUT -j HCB-INPUT" "$CONF" 2>/dev/null; then
+                awk -v p="$PORT" '/-A INPUT -j HCB-INPUT/ && !done { print "-A INPUT -p tcp -m tcp --dport " p " -j ACCEPT"; done=1 } { print }' "$CONF" > "${CONF}.tmp" && mv -f "${CONF}.tmp" "$CONF"
+            else
+                printf '%s\n' "-A INPUT -p tcp -m tcp --dport ${PORT} -j ACCEPT" >> "$CONF"
+            fi
         fi
-    fi
+    done
 }
 
 open_initial_firewall() {
@@ -61,12 +64,16 @@ open_initial_firewall() {
         cat <<'EOF' > /etc/rcS.d/S39fixiptables
 #!/bin/sh
 CONF="/etc/default/iptables.conf"
-if [ -f "$CONF" ] && ! grep -q -- "--dport 22 -j ACCEPT" "$CONF" 2>/dev/null; then
-    if grep -q -- "-A INPUT -j HCB-INPUT" "$CONF" 2>/dev/null; then
-        awk '/-A INPUT -j HCB-INPUT/ && !done { print "-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT"; print "-A INPUT -p tcp -m tcp --dport 80 -j ACCEPT"; done=1 } { print }' "$CONF" > "${CONF}.tmp" && mv -f "${CONF}.tmp" "$CONF"
-    else
-        printf '%s\n%s\n' '-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT' '-A INPUT -p tcp -m tcp --dport 80 -j ACCEPT' >> "$CONF"
-    fi
+if [ -f "$CONF" ]; then
+    for PORT in 22 80; do
+        if ! grep -q -- "--dport ${PORT} -j ACCEPT" "$CONF" 2>/dev/null; then
+            if grep -q -- "-A INPUT -j HCB-INPUT" "$CONF" 2>/dev/null; then
+                awk -v p="$PORT" '/-A INPUT -j HCB-INPUT/ && !done { print "-A INPUT -p tcp -m tcp --dport " p " -j ACCEPT"; done=1 } { print }' "$CONF" > "${CONF}.tmp" && mv -f "${CONF}.tmp" "$CONF"
+            else
+                printf '%s\n' "-A INPUT -p tcp -m tcp --dport ${PORT} -j ACCEPT" >> "$CONF"
+            fi
+        fi
+    done
 fi
 EOF
         chmod +x /etc/rcS.d/S39fixiptables 2>/dev/null
@@ -89,6 +96,7 @@ install_dropbear_and_password() {
         log_msg "Downloading ${IPK_NAME} from ${ASSET_BASE_URL}..."
         if curl -fNks --connect-timeout 3 --max-time 30 "${ASSET_BASE_URL}/${IPK_NAME}" -o "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 && [ -s "/tmp/${IPK_NAME}" ]; then
             opkg install --force-downgrade --force-overwrite --force-reinstall "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 || \
+                opkg install --force-depends --force-downgrade --force-overwrite --force-reinstall "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 || \
                 opkg install --force-reinstall "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 || \
                 opkg install "/tmp/${IPK_NAME}" >> "$LOG_FILE" 2>&1 || \
                 log_msg "[WARN] opkg install ${IPK_NAME} returned non-zero"
@@ -98,10 +106,18 @@ install_dropbear_and_password() {
         rm -f "/tmp/${IPK_NAME}"
     fi
 
-    [ ! -f "$TARGET_AUTH" ] && TARGET_AUTH="/etc/passwd"
-    if [ -f "$TARGET_AUTH" ]; then
+    if [ -f /etc/shadow ] && grep -q "^root:" /etc/shadow 2>/dev/null; then
+        TARGET_AUTH="/etc/shadow"
+        AUTH_BAK="${BACKUP_DIR}/shadow.bak"
+        # Zorg dat /etc/passwd 'root:x:' gebruikt zodat Dropbear /etc/shadow leest
+        if grep -q "^root:[!*]:" /etc/passwd 2>/dev/null; then
+            sed -i 's#^root:[^:]*:#root:x:#' /etc/passwd
+        fi
+    else
+        TARGET_AUTH="/etc/passwd"
         AUTH_BAK="${BACKUP_DIR}/passwd.bak"
-        [ "$TARGET_AUTH" = "/etc/shadow" ] && AUTH_BAK="${BACKUP_DIR}/shadow.bak"
+    fi
+    if [ -f "$TARGET_AUTH" ]; then
         sed -i "s#^root:[^:]*:#root:${ROOT_PASS_HASH}:#" "$TARGET_AUTH"
         if ! grep -q "^root:${ROOT_PASS_HASH}:" "$TARGET_AUTH" 2>/dev/null || [ ! -s "$TARGET_AUTH" ]; then
             [ -s "$AUTH_BAK" ] && cp "$AUTH_BAK" "$TARGET_AUTH"
@@ -109,6 +125,9 @@ install_dropbear_and_password() {
         fi
     fi
 
+    if [ -f /etc/default/dropbear ]; then
+        sed -i 's/NO_START=1/NO_START=0/g' /etc/default/dropbear 2>/dev/null || true
+    fi
     if [ -x /usr/sbin/update-rc.d ] && [ -x /etc/init.d/dropbear ]; then
         /usr/sbin/update-rc.d dropbear defaults >/dev/null 2>&1 || true
     fi
@@ -122,12 +141,15 @@ install_dropbear_and_password() {
     /etc/init.d/iptables restart >> "$LOG_FILE" 2>&1 || true
     iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1
     iptables -I INPUT -p tcp --dport 22 -j ACCEPT >/dev/null 2>&1
+    if ! ps | grep -q '[l]ighttpd' && [ -x /etc/init.d/lighttpd ]; then
+        /etc/init.d/lighttpd start >> "$LOG_FILE" 2>&1 || true
+    fi
     /etc/init.d/dropbear restart >> "$LOG_FILE" 2>&1 || /etc/init.d/dropbear start >> "$LOG_FILE" 2>&1 || true
     if ps | grep -q '[d]ropbear'; then
         log_msg "SSH (dropbear) started — login: root / password: toon"
     else
         log_msg "[WARN] dropbear process not detected after init.d start; attempting direct launch"
-        /usr/sbin/dropbear -r /etc/dropbear/dropbear_rsa_host_key >> "$LOG_FILE" 2>&1 || true
+        [ -x /usr/sbin/dropbear ] && /usr/sbin/dropbear -r /etc/dropbear/dropbear_rsa_host_key >> "$LOG_FILE" 2>&1 || true
         ps | grep -q '[d]ropbear' && log_msg "SSH (dropbear) started directly — login: root / password: toon" || log_msg "[WARN] dropbear could not be started"
     fi
 }
@@ -177,8 +199,8 @@ disable_quby_vpn_and_telemetry() {
         killall -STOP happ_scsync >/dev/null 2>&1 || true
         [ ! -f "${BACKUP_DIR}/config_happ_scsync.xml.bak" ] && cp "$CFG_SCSYNC" "${BACKUP_DIR}/config_happ_scsync.xml.bak" 2>/dev/null
         sed -i 's~Standalone~Toon~g' "$CFG_SCSYNC"
-        sed -i 's~<activated>0</activated>~<activated>1</activated>~g' "$CFG_SCSYNC"
-        sed -i 's~<wizardDone>0</wizardDone>~<wizardDone>1</wizardDone>~g' "$CFG_SCSYNC"
+        sed -i 's~<activated> *0 *</activated>~<activated>1</activated>~g' "$CFG_SCSYNC"
+        sed -i 's~<wizardDone> *0 *</wizardDone>~<wizardDone>1</wizardDone>~g' "$CFG_SCSYNC"
         sed -i 's~<SoftwareUpdates>0</SoftwareUpdates>~<SoftwareUpdates>1</SoftwareUpdates>~g' "$CFG_SCSYNC"
         sed -i 's~<ElectricityDisplay>0</ElectricityDisplay>~<ElectricityDisplay>1</ElectricityDisplay>~g' "$CFG_SCSYNC"
         sed -i 's~<GasDisplay>0</GasDisplay>~<GasDisplay>1</GasDisplay>~g' "$CFG_SCSYNC"
@@ -217,7 +239,7 @@ disable_quby_vpn_and_telemetry() {
     fi
 
     if [ "$ARCH" = "qb2" ] && [ -f /etc/init.d/samba ] && ! grep -q "do not start nmbd" /etc/init.d/samba; then
-        sed -i '/CONFIG_FILE/a\\n# do not start nmbd on Toon 1\nexit 0' /etc/init.d/samba
+        awk '/CONFIG_FILE/ && !done { print; print ""; print "# do not start nmbd on Toon 1"; print "exit 0"; done=1; next } { print }' /etc/init.d/samba > /etc/init.d/samba.tmp && mv -f /etc/init.d/samba.tmp /etc/init.d/samba
     fi
 
     if [ "$ARCH" = "nxt" ] && [ -d /etc/udhcpc.d ]; then
@@ -230,7 +252,7 @@ patch_lighttpd_and_certs() {
     LIGHTTPD_CONF="/qmf/etc/lighttpd/lighttpd.conf"
     if [ -f "$LIGHTTPD_CONF" ] && ! grep -q '"sensors"' "$LIGHTTPD_CONF"; then
         cp "$LIGHTTPD_CONF" "${LIGHTTPD_CONF}.backup" 2>/dev/null
-        sed -i '/"\.tar\.bz2"/a\  ".json" => "application/json",\n  "sensors" => "application/json",' "$LIGHTTPD_CONF"
+        awk '/\.tar\.bz2/ && !done { print; print "  \".json\" => \"application/json\","; print "  \"sensors\" => \"application/json\","; done=1; next } { print }' "$LIGHTTPD_CONF" > "${LIGHTTPD_CONF}.tmp" && mv -f "${LIGHTTPD_CONF}.tmp" "$LIGHTTPD_CONF"
         if [ ! -s "$LIGHTTPD_CONF" ] || ! grep -q '"sensors"' "$LIGHTTPD_CONF" 2>/dev/null; then
             [ -s "${LIGHTTPD_CONF}.backup" ] && cp "${LIGHTTPD_CONF}.backup" "$LIGHTTPD_CONF"
             log_msg "[WARN] Restored ${LIGHTTPD_CONF} backup after patch verification failed"

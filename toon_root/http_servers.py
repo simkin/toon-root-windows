@@ -570,7 +570,7 @@ class ToonRootRuntime:
                 port_used = self._sc_server.server_port
             else:
                 port_used = self.payload_port
-            host = self.laptop_ip
+            host = "1.0.0.1" if self.inject_host == "1.1" else self.laptop_ip
         base_url = f"http://{host}" if int(port_used) == 80 else f"http://{host}:{port_used}"
         normalized = raw_cmd.replace("\r\n", "\n").replace("\r", "\n").rstrip()
         return normalized.replace(PAYLOAD_BASE_URL_TOKEN, base_url) + "\n"
