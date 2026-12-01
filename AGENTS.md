@@ -19,5 +19,5 @@ When writing code comments, documentation, commit messages, or responses:
 
 ## Commands & Testing
 - Run unit tests with Python:
-  `C:\Users\lmole\AppData\Local\Python\bin\python.exe -B -m unittest discover -s tests -v`
+  `python -B -m unittest discover -s tests -v` (or `<LOCALAPPDATA>\Python\bin\python.exe -B -m unittest discover -s tests -v` on Windows if `python` is not on `PATH`).
 - Keep `forum_reactie.txt` and `tester-feedback.txt` untracked (`git status` should not stage them).
