@@ -65,6 +65,13 @@ class DnsServerTests(unittest.TestCase):
         srv._process_packet(_make_dns_query("feed.hae.int", QTYPE_A, 0x1112), "192.168.99.77")
         self.assertEqual(toon_ips, ["192.168.99.77"])
 
+        # 1b. Korte payload-hostnaam r.t A -> target_ip
+        resp_rt = srv._process_packet(_make_dns_query("r.t", QTYPE_A, 0x1113), "192.168.99.77")
+        assert resp_rt is not None
+        self.assertEqual(resp_rt[:2], b"\x11\x13")
+        self.assertTrue(resp_rt.endswith(socket.inet_aton("192.168.99.50")))
+        self.assertEqual(toon_ips, ["192.168.99.77"])
+
         # 2. feed.hae.int AAAA -> empty NOERROR
         resp_aaaa = srv._process_packet(_make_dns_query("feed.hae.int", QTYPE_AAAA, 0x2222), "192.168.99.77")
         assert resp_aaaa is not None
@@ -99,7 +106,7 @@ class DnsServerTests(unittest.TestCase):
         self.assertTrue(resp_fwd.endswith(socket.inet_aton("93.184.216.34")))
 
         stats = srv.get_stats()
-        self.assertEqual(stats["feed"], 3)
+        self.assertEqual(stats["feed"], 4)
         self.assertEqual(stats["blocked"], 2)
         self.assertEqual(stats["forwarded"], 1)
         self.assertEqual(stats["errors"], 1)

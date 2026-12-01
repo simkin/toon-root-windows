@@ -79,17 +79,35 @@ class HttpServersTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("<Version>99.99.99</Version>", data.decode("utf-8"))
 
-        # 4. GetUpgrade injection + firmware versie-logging (incl. waarschuwing bij 5.xx.100)
+        # 4. GetUpgrade respons (standaard r.t hostnaam) + firmware versie-logging (incl. waarschuwing bij 5.xx.100)
         upg_xml = (
             '<action class="request" uuid="eneco-001-999:hcb_config" commonname="eneco-001-999" requestid="14">'
             "<u:GetUpgrade><Arch>nxt</Arch><Ver>5.49.100</Ver></u:GetUpgrade></action>"
         )
         code, _, data = runtime.dispatch_service_center("POST", "/hcb_config", upg_xml, "192.168.99.77")
         self.assertEqual(code, 200)
-        self.assertIn("7.;curl 192.168.99.10:8081|sh;;", data.decode("utf-8"))
+        self.assertIn("7.;curl r.t:8081|sh;;", data.decode("utf-8"))
         self.assertTrue(runtime.upgrade_sent)
         self.assertTrue(any("ver=5.49.100" in line for line in logs))
         self.assertTrue(any("AWS IoT / testgroep" in line for line in logs))
+
+        # 4b. Op poort 80 geeft zowel r.t als 1.1 exact 16 tekens in <Ver>
+        rt_p80 = ToonRootRuntime(
+            laptop_ip="192.168.8.165",
+            payload_port=80,
+            payload_cmd="true",
+            log_fn=lambda _: None,
+            status_fn=lambda _: None,
+            prefer_latest_extra_apps=False,
+        )
+        code_80, _, data_80 = rt_p80.dispatch_service_center("POST", "/hcb_config", upg_xml, "192.168.8.171")
+        self.assertEqual(code_80, 200)
+        self.assertIn("<Ver>7.;curl r.t|sh;;</Ver>", data_80.decode("utf-8"))
+
+        rt_p80.inject_host = "1.1"
+        code_11, _, data_11 = rt_p80.dispatch_service_center("POST", "/hcb_config", upg_xml, "192.168.8.171")
+        self.assertEqual(code_11, 200)
+        self.assertIn("<Ver>7.;curl 1.1|sh;;</Ver>", data_11.decode("utf-8"))
 
         # 5. Boxtalk ná GetUpgrade geeft leeg 200 OK zodat hcb_config niet opnieuw wordt onderbroken
         code, _, data = runtime.dispatch_service_center("POST", "/hcb_config", bt_xml, "192.168.99.77")
@@ -471,7 +489,7 @@ class HttpServersTests(unittest.TestCase):
             runtime_shared._sc_server.RequestHandlerClass(_ChunkedSocket(), ("192.168.99.77", 54322), None)
             chunk_resp = post_out.getvalue().decode("utf-8")
             self.assertIn("200 OK", chunk_resp)
-            self.assertIn(f"7.;curl 127.0.0.1:{free_shared_port}|sh;;", chunk_resp)
+            self.assertIn(f"7.;curl r.t:{free_shared_port}|sh;;", chunk_resp)
         finally:
             runtime_shared.stop()
         self.assertFalse(runtime_shared.is_running)

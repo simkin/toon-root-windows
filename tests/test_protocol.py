@@ -67,6 +67,12 @@ class ProtocolTests(unittest.TestCase):
         upg_80_xml = make_upgrade_response("toon1", "56", "192.168.8.165", 80)
         self.assertIn("<Ver>7.;curl 192.168.8.165|sh;;</Ver>", upg_80_xml)
 
+        upg_rt_xml = make_upgrade_response("toon1", "57", "192.168.8.165", 80, inject_host="r.t")
+        self.assertIn("<Ver>7.;curl r.t|sh;;</Ver>", upg_rt_xml)
+
+        upg_11_xml = make_upgrade_response("toon1", "58", "192.168.8.165", 80, inject_host="1.1")
+        self.assertIn("<Ver>7.;curl 1.1|sh;;</Ver>", upg_11_xml)
+
     def test_parse_get_upgrade_details_extracts_arch_ver_uuid_and_request_id(self):
         xml = (
             '<action class="invoke" uuid="qb-659916001600-1832A06REV:hcb_config" '

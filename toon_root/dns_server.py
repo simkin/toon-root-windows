@@ -22,6 +22,8 @@ RCODE_NXDOMAIN = 3
 
 BLOCKED_DOMAINS = frozenset({"iot.eu-west-1.amazonaws.com", "iot.amazonaws.com"})
 INTERCEPT_DOMAIN = "feed.hae.int"
+SHORT_PAYLOAD_DOMAIN = "r.t"
+INTERCEPT_DOMAINS = frozenset({INTERCEPT_DOMAIN, SHORT_PAYLOAD_DOMAIN})
 
 
 def is_blocked_domain(qname: str) -> bool:
@@ -293,7 +295,7 @@ class LocalDNSServer:
             qname = query.qname
             qtype_str = _qtype_label(query.qtype)
 
-            if qname == INTERCEPT_DOMAIN:
+            if qname in INTERCEPT_DOMAINS:
                 self._inc_stat("feed")
                 is_new_client = False
                 with self._lock:
@@ -302,7 +304,7 @@ class LocalDNSServer:
                         is_new_client = True
                 if is_new_client:
                     self.on_toon_ip(client_ip)
-                if self.on_feed_hit is not None:
+                if qname == INTERCEPT_DOMAIN and self.on_feed_hit is not None:
                     self.on_feed_hit(client_ip)
 
                 if query.qtype in (QTYPE_A, QTYPE_ANY):
@@ -376,7 +378,7 @@ class LocalDNSServer:
             needs_forward = False
             try:
                 q = parse_dns_query(data)
-                needs_forward = q.qname != INTERCEPT_DOMAIN and not is_blocked_domain(q.qname)
+                needs_forward = q.qname not in INTERCEPT_DOMAINS and not is_blocked_domain(q.qname)
             except Exception:
                 needs_forward = False
 
