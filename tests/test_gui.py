@@ -382,6 +382,30 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertFalse(gui._unifi_busy)
                     self.assertEqual(seen_errs, ["boom-unifi"])
 
+                    # Update-check werkt knop bij zodra er een nieuwere release op GitHub staat
+                    from toon_root.updater import UpdateCheckResult
+
+                    fake_upd = UpdateCheckResult(
+                        ok=True,
+                        update_available=True,
+                        current_version="1.0.4",
+                        latest_version="9.9.9",
+                        release_url="https://github.com/simkin/toon-root-windows/releases/tag/v9.9.9",
+                        zip_url="https://api.github.com/repos/simkin/toon-root-windows/zipball/v9.9.9",
+                        published_at="2026-12-05",
+                        notes="Nieuwe update",
+                        message="Nieuwe versie beschikbaar: v9.9.9",
+                    )
+                    with patch("toon_root.gui.check_for_app_update", return_value=fake_upd):
+                        gui._check_for_updates_async(user_initiated=False)
+                        deadline = time.monotonic() + 2.0
+                        while gui._update_check_busy and time.monotonic() < deadline:
+                            root.update()
+                            time.sleep(0.02)
+                        root.update()
+                    self.assertEqual(str(gui.btn_update_check.cget("text")), "Update v9.9.9!")
+                    self.assertIn("[UPDATE]", gui.log_box.get("1.0", "end-1c"))
+
                     gui.toon_runtime = None
                 finally:
                     gui._on_close()

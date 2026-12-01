@@ -1,5 +1,7 @@
 """Toon 1 & 2 Root Assistent pakket voor Windows en UniFi OS / Cloud Connector."""
 
+__version__ = "1.0.4"
+
 from toon_root.dns_server import LocalDNSServer
 from toon_root.http_servers import (
     ASSETS_DIR,
@@ -27,6 +29,7 @@ from toon_root.profile_store import SiteProfile, SiteProfileStore
 from toon_root.unifi_client import CLOUD_API_BASE_URL, UniFiAPIError, UniFiClient
 
 __all__ = [
+    "__version__",
     "ASSETS_DIR",
     "BUNDLED_ASSETS",
     "CLOUD_API_BASE_URL",

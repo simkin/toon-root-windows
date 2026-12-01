@@ -76,6 +76,7 @@ Kies bovenaan één van de twee opties:
 4. Volg de voortgang in **Stap 3B**: de tool bewaakt automatisch elke fase (DNS, Service Center `:31080`, activatie/`GetUpgrade`, payload en script-afronding) en toont bij een blokkade zelf een begeleide melding met directe actieknoppen (*Windows Firewall Openzetten*, *Activatie & Netwerk Hulp*, *Controleer Router / DNS*, *Test Lokale Servers*), zonder dat je zelf *Live Logs* hoeft uit te pluizen. Voor handmatige uitleg staat daar ook **Activatie & Recovery Hulp**.
 5. Zodra de Toon `/payload.sh` heeft opgehaald, zie je de uitvoer-mijlpalen live op regel `5.` en in **Live Logs** (uitgelezen vanaf `http://<Toon-IP>/rsrc/log`). Daarna log je in via **`ssh root@<Toon-IP>`** (wachtwoord: `toon`) met **Kopieer SSH** of **Open SSH**.
 6. Klik na afloop op **Stop Servers & Ruim Test-VLAN/Wi-Fi Op** zodat je router en Wi-Fi weer teruggaan naar de oude staat.
+- **Zelf-update:** Rechtsboven naast **Credits** controleert de app bij opstarten (of via **Check Update**) op nieuwe GitHub Releases en kan bij zowel `git clone`- als ZIP-installaties automatisch upgraden en herstarten.
 
 ---
 
@@ -107,7 +108,7 @@ Alle benodigde root-scripts in deze repo zijn herschreven in POSIX `sh` voor Bus
 - [toon_root/assets/tsc_helper.sh](toon_root/assets/tsc_helper.sh) — beknopte `/usr/bin/tsc`-daemon voor `/tmp/tsc.command` (ToonStore installatie/verwijdering, Toon 2 sensoren naar `/qmf/www/tsc/sensors`, SSH-firewallbewaking).
 - De overige binaire/statische assets in [toon_root/assets/](toon_root/assets/) zijn de twee `dropbear_*.ipk`-pakketten, `toonstore.tar.gz` (`5.2.3`), `freetoon.tar.gz` (`1.0.9`), `retoon.tar.gz` (`1.0.18`) en `cacert.pem`.
 
-Voor het draaien van de **42 unit tests**:
+Voor het draaien van de **45 unit tests**:
 
 ```powershell
 python -B -m unittest discover -s tests -v

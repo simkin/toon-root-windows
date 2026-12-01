@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+from pathlib import Path
 import queue
 import re
 import socket
@@ -20,6 +21,7 @@ import webbrowser
 
 import requests
 
+from toon_root import __version__
 from toon_root.dns_server import LocalDNSServer, is_self_loop_upstream, parse_dns_query
 from toon_root.http_servers import (
     PAYLOAD_BASE_URL_TOKEN,
@@ -46,6 +48,12 @@ from toon_root.network_utils import (
     validate_subnet_cidr,
 )
 from toon_root.profile_store import SiteProfile, SiteProfileStore
+from toon_root.updater import (
+    RELEASES_PAGE_URL,
+    UpdateCheckResult,
+    check_for_app_update,
+    perform_app_upgrade,
+)
 from toon_root.unifi_client import (
     CLOUD_API_BASE_URL,
     UniFiClient,
@@ -307,7 +315,7 @@ class ToonRootGUI:
 
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Toon 1 & 2 Root Assistent (Windows + UniFi Router / Cloud)")
+        self.root.title(f"Toon 1 & 2 Root Assistent v{__version__} (Windows + UniFi Router / Cloud)")
         self.root.geometry("1060x880")
         self.root.minsize(920, 760)
 
@@ -317,6 +325,9 @@ class ToonRootGUI:
         self._selftest_busy = False
         self._extra_fetch_busy = False
         self._extra_apps_checked_online = False
+        self._update_check_busy = False
+        self._latest_update_info: UpdateCheckResult | None = None
+        self._update_check_after_id: str | None = None
         self._loading_settings = False
         self._last_local_url = "https://192.168.1.1"
         self._saved_new_psk = "ToonRoot2026!"
@@ -363,6 +374,12 @@ class ToonRootGUI:
         self._run_preflight_checks()
         self._refresh_cleanup_status()
         self._schedule_ui_pump()
+        try:
+            self._update_check_after_id = self.root.after(
+                900, lambda: self._check_for_updates_async(user_initiated=False)
+            )
+        except (tk.TclError, RuntimeError):
+            self._update_check_after_id = None
 
     def _schedule_ui_pump(self) -> None:
         if self._is_closing:
@@ -612,6 +629,12 @@ class ToonRootGUI:
         ).pack(side="left", fill="x", expand=True)
 
         ttk.Button(top_status, text="Credits", command=self._show_credits).pack(side="right", padx=(8, 0))
+        self.btn_update_check = ttk.Button(
+            top_status,
+            text=f"v{__version__} • Check Update",
+            command=self._on_update_button_clicked,
+        )
+        self.btn_update_check.pack(side="right", padx=(8, 0))
 
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=12, pady=(4, 10))
@@ -3118,6 +3141,193 @@ class ToonRootGUI:
             foreground="#475569",
         ).pack(anchor="w", pady=(8, 4))
 
+    def _on_update_button_clicked(self) -> None:
+        info = self._latest_update_info
+        if info is not None and info.ok and info.update_available:
+            self._show_update_dialog(info)
+            return
+        self._check_for_updates_async(user_initiated=True)
+
+    def _check_for_updates_async(self, *, user_initiated: bool = False) -> None:
+        if self._is_closing or self._update_check_busy:
+            return
+        self._update_check_busy = True
+        if user_initiated:
+            self.btn_update_check.configure(state="disabled", text="Controleren...")
+            self.set_status("Controleren op nieuwere versie op GitHub...")
+
+        def _work() -> UpdateCheckResult:
+            return check_for_app_update(current_version=__version__, timeout=4.0)
+
+        def _done(result: UpdateCheckResult) -> None:
+            self._update_check_busy = False
+            if self._is_closing:
+                return
+            try:
+                if not self.root.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+
+            if result.ok and result.update_available:
+                self._latest_update_info = result
+                self.btn_update_check.configure(
+                    state="normal",
+                    text=f"Update v{result.latest_version}!",
+                    style="Primary.TButton",
+                )
+                self._append_log(
+                    f"[UPDATE] Nieuwe versie beschikbaar: v{result.latest_version} (huidige: v{result.current_version}). "
+                    "Klik rechtsboven op de Update-knop om bij te werken."
+                )
+                if user_initiated:
+                    self.set_status(f"Update beschikbaar: v{result.latest_version}")
+                    self._show_update_dialog(result)
+                return
+
+            self.btn_update_check.configure(
+                state="normal",
+                text=f"v{__version__} • Check Update",
+                style="TButton",
+            )
+            if not user_initiated:
+                return
+
+            if result.ok:
+                self.set_status(result.message)
+                messagebox.showinfo("Geen update nodig", result.message)
+            else:
+                self.set_status(result.message)
+                if messagebox.askyesno(
+                    "Updatecontrole mislukt",
+                    f"{result.message}\n\nWil je de GitHub Releases-pagina in de browser openen?",
+                ):
+                    webbrowser.open(result.release_url or RELEASES_PAGE_URL)
+
+        def _runner() -> None:
+            res = _work()
+            self._safe_ui(lambda r=res: _done(r))
+
+        threading.Thread(target=_runner, name="AppUpdateCheck", daemon=True).start()
+
+    def _restart_current_app(self) -> None:
+        app_root = Path(__file__).resolve().parent.parent
+        script_path = app_root / "toon_root_windows.py"
+        try:
+            subprocess.Popen(
+                [sys.executable, "-B", str(script_path)],
+                cwd=str(app_root),
+            )
+        except OSError as exc:
+            messagebox.showerror(
+                "Herstart mislukt",
+                f"Update is geïnstalleerd, maar kon app niet automatisch herstarten:\n{exc}\n\nStart handmatig opnieuw op.",
+            )
+            return
+        self._finalize_close()
+
+    def _show_update_dialog(self, result: UpdateCheckResult) -> None:
+        dlg = tk.Toplevel(self.root)
+        dlg.title(f"Update beschikbaar: v{result.latest_version}")
+        dlg.geometry("680x480")
+        dlg.transient(self.root)
+
+        wrap = ttk.Frame(dlg, padding=14)
+        wrap.pack(fill="both", expand=True)
+
+        date_tag = f" ({result.published_at})" if result.published_at else ""
+        ttk.Label(
+            wrap,
+            text=f"Toon Root Assistent v{result.latest_version}{date_tag} is beschikbaar (huidige: v{result.current_version}).",
+            font=("Segoe UI", 10, "bold"),
+            wraplength=630,
+        ).pack(anchor="w", pady=(0, 8))
+
+        notes_box = scrolledtext.ScrolledText(
+            wrap,
+            wrap="word",
+            height=14,
+            bg="#f8fafc",
+            fg="#0f172a",
+            font=("Segoe UI", 9),
+            padx=8,
+            pady=8,
+        )
+        notes_box.insert("1.0", result.notes or "Bekijk de wijzigingen op GitHub Releases.")
+        self._make_text_readonly_copyable(notes_box)
+        notes_box.pack(fill="both", expand=True, pady=(0, 8))
+
+        upg_status_var = tk.StringVar(
+            value="Klik op 'Nu Upgraden & Herstarten' om automatisch bij te werken."
+        )
+        ttk.Label(wrap, textvariable=upg_status_var, foreground="#1e3a8a", wraplength=630).pack(
+            anchor="w", pady=(0, 8)
+        )
+
+        btn_row = ttk.Frame(wrap)
+        btn_row.pack(fill="x")
+
+        btn_browser = ttk.Button(
+            btn_row,
+            text="Open GitHub Releases",
+            command=lambda: webbrowser.open(result.release_url or RELEASES_PAGE_URL),
+        )
+        btn_browser.pack(side="left")
+
+        btn_close = ttk.Button(btn_row, text="Later", command=dlg.destroy)
+        btn_close.pack(side="right")
+
+        btn_upgrade = ttk.Button(btn_row, text="Nu Upgraden & Herstarten", style="Primary.TButton")
+        btn_upgrade.pack(side="right", padx=(0, 8))
+
+        def _do_upgrade() -> None:
+            if (self.dns_server and self.dns_server.is_running) or (
+                self.toon_runtime and self.toon_runtime.is_running
+            ):
+                if not messagebox.askyesno(
+                    "Servers actief",
+                    "Lokale servers draaien nog. De upgrade stopt eerst DNS / Service Center.\n\nDoorgaan?",
+                    parent=dlg,
+                ):
+                    return
+                self.stop_services()
+
+            btn_upgrade.configure(state="disabled")
+            btn_close.configure(state="disabled")
+            upg_status_var.set("Bezig met downloaden en bijwerken van bestanden...")
+            app_root = Path(__file__).resolve().parent.parent
+
+            def _worker() -> tuple[bool, str]:
+                return perform_app_upgrade(app_root, result.zip_url, expected_tag=result.latest_version)
+
+            def _after(ok: bool, msg: str) -> None:
+                if self._is_closing or not dlg.winfo_exists():
+                    return
+                if ok:
+                    self._append_log(f"[UPDATE] {msg}")
+                    upg_status_var.set(msg)
+                    messagebox.showinfo(
+                        "Update geïnstalleerd",
+                        f"{msg}\n\nDe applicatie wordt nu opnieuw gestart.",
+                        parent=dlg,
+                    )
+                    dlg.destroy()
+                    self._restart_current_app()
+                else:
+                    btn_upgrade.configure(state="normal")
+                    btn_close.configure(state="normal")
+                    upg_status_var.set(f"Mislukt: {msg}")
+                    self._append_log(f"[UPDATE FOUT] {msg}")
+                    messagebox.showerror("Upgrade mislukt", msg, parent=dlg)
+
+            def _runner() -> None:
+                ok_u, msg_u = _worker()
+                self._safe_ui(lambda o=ok_u, m=msg_u: _after(o, m))
+
+            threading.Thread(target=_runner, name="AppUpgradeInstall", daemon=True).start()
+
+        btn_upgrade.configure(command=_do_upgrade)
+
     def _selected_console_id(self) -> str | None:
         if self.conn_mode_var.get() != "cloud":
             return None
@@ -4549,6 +4759,12 @@ class ToonRootGUI:
 
     def _finalize_close(self) -> None:
         self._is_closing = True
+        if self._update_check_after_id is not None:
+            try:
+                self.root.after_cancel(self._update_check_after_id)
+            except (tk.TclError, RuntimeError):
+                pass
+            self._update_check_after_id = None
         if self._ui_pump_id is not None:
             try:
                 self.root.after_cancel(self._ui_pump_id)
