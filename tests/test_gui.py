@@ -299,6 +299,15 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertEqual(root.clipboard_get(), checks_txt)
                     self.assertEqual(gui.payload_port_var.get(), "80")
 
+                    # AWS IoT DNS-hit markeert DNS-fase en toont gerichte 5.xx.100 melding
+                    gui._reset_live_checks()
+                    gui._on_dns_aws_iot("192.168.99.66", "a1b2-ats.iot.eu-west-1.amazonaws.com")
+                    root.update()
+                    self.assertTrue(gui._stage_state["dns"])
+                    self.assertTrue(gui.live_alert_frame.winfo_manager())
+                    self.assertIn("AWS IoT", gui.live_alert_var.get())
+                    self.assertEqual(gui._detected_toon_ip, "192.168.99.66")
+
                     # Begeleide alerts voor DNS-, SC-, activatie-, firmware- en payload-stadia in Stap 3B
                     fake_wait_rt = MagicMock()
                     fake_wait_rt.is_running = True

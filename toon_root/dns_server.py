@@ -6,6 +6,7 @@ import ipaddress
 import socket
 import struct
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable
@@ -162,6 +163,7 @@ class LocalDNSServer:
         listen_port: int = 53,
         upstream_timeout: float = 2.0,
         on_feed_hit_fn: Callable[[str], None] | None = None,
+        on_aws_iot_fn: Callable[[str, str], None] | None = None,
     ):
         self.listen_ip = listen_ip
         self.listen_port = int(listen_port)
@@ -171,6 +173,7 @@ class LocalDNSServer:
         self.log = log_fn
         self.on_toon_ip = on_toon_ip_fn
         self.on_feed_hit = on_feed_hit_fn
+        self.on_aws_iot = on_aws_iot_fn
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -179,6 +182,7 @@ class LocalDNSServer:
         self._forward_pool: ThreadPoolExecutor | None = None
         self._bound_port: int | None = None
         self._seen_clients: set[str] = set()
+        self._logged_fwd: dict[tuple[str, str, int, str], float] = {}
         self._stats = {"total": 0, "feed": 0, "blocked": 0, "forwarded": 0, "errors": 0}
 
     @property
@@ -201,6 +205,7 @@ class LocalDNSServer:
                 return
             self._stop_event.clear()
             self._seen_clients.clear()
+            self._logged_fwd.clear()
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 sock.settimeout(0.5)
@@ -308,17 +313,38 @@ class LocalDNSServer:
 
             if is_blocked_domain(qname):
                 self._inc_stat("blocked")
+                if self.on_aws_iot is not None:
+                    try:
+                        self.on_aws_iot(client_ip, qname)
+                    except Exception:
+                        pass
                 if query.qtype in (QTYPE_A, QTYPE_ANY):
                     self.log(f"DNS {client_ip} -> {qname} ({qtype_str}) => 0.0.0.0 (geblokkeerd)")
                     return build_a_reply(data, query, "0.0.0.0", ttl=30)
+                self.log(f"DNS {client_ip} -> {qname} ({qtype_str}) => leeg NOERROR (geblokkeerd)")
                 return build_empty_reply(data, query, rcode=RCODE_NOERROR)
 
             forwarded = self._forward_query(data)
+            outcome = "ok" if forwarded is not None else "fail"
+            should_log_fwd = False
+            if client_ip not in ("127.0.0.1", self.target_ip):
+                now = time.monotonic()
+                fwd_key = (client_ip, qname, query.qtype, outcome)
+                with self._lock:
+                    last_ts = self._logged_fwd.get(fwd_key, 0.0)
+                    if now - last_ts >= 30.0:
+                        self._logged_fwd[fwd_key] = now
+                        should_log_fwd = True
+
             if forwarded is not None:
                 self._inc_stat("forwarded")
+                if should_log_fwd:
+                    self.log(f"DNS {client_ip} -> {qname} ({qtype_str}) => doorgestuurd naar {self.upstream_dns}")
                 return forwarded
 
             self._inc_stat("errors")
+            if should_log_fwd:
+                self.log(f"DNS {client_ip} -> {qname} ({qtype_str}) => SERVFAIL (upstream {self.upstream_dns} onbereikbaar)")
             return build_empty_reply(data, query, rcode=RCODE_SERVFAIL)
         except Exception as exc:
             self._inc_stat("errors")

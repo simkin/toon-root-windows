@@ -40,6 +40,7 @@ class DnsServerTests(unittest.TestCase):
     def test_process_packet_intercepts_blocks_and_forwards(self):
         logs: list[str] = []
         toon_ips: list[str] = []
+        aws_hits: list[tuple[str, str]] = []
 
         srv = LocalDNSServer(
             listen_ip="127.0.0.1",
@@ -49,6 +50,7 @@ class DnsServerTests(unittest.TestCase):
             on_toon_ip_fn=toon_ips.append,
             listen_port=0,
             upstream_timeout=0.2,
+            on_aws_iot_fn=lambda ip, dom: aws_hits.append((ip, dom)),
         )
 
         # 1. Intercept feed.hae.int A -> target_ip
@@ -101,6 +103,8 @@ class DnsServerTests(unittest.TestCase):
         self.assertEqual(stats["blocked"], 2)
         self.assertEqual(stats["forwarded"], 1)
         self.assertEqual(stats["errors"], 1)
+        self.assertEqual(len(aws_hits), 2)
+        self.assertTrue(any("doorgestuurd naar 1.1.1.1" in ln for ln in logs))
 
     def test_start_and_stop_lifecycle_binds_and_joins_cleanly(self):
         srv = LocalDNSServer(

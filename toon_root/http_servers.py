@@ -418,6 +418,8 @@ class ToonRootRuntime:
         body: str,
         client_ip: str,
         is_selftest: bool = False,
+        user_agent: str = "",
+        host_header: str = "",
     ) -> tuple[int, str, bytes]:
         """Verwerk een Service Center HTTP-request en retourneer (status_code, content_type, body)."""
         if method == "GET":
@@ -489,9 +491,15 @@ class ToonRootRuntime:
                 meta_parts = [
                     f"cn={cn or '?'}",
                     f"arch={details['arch'] or '?'}",
+                    f"flav={details['flav'] or '?'}",
                     f"ver={details['ver'] or '?'}",
                     f"rid={rid}",
+                    f"uuid={details['uuid'] or '?'}",
                 ]
+                if user_agent:
+                    meta_parts.append(f"ua={user_agent}")
+                if host_header:
+                    meta_parts.append(f"host={host_header}")
                 inject_target = (
                     self.laptop_ip
                     if int(effective_payload_port) == 80
@@ -524,16 +532,21 @@ class ToonRootRuntime:
                     self._check_fw_sent = True
             if should_nudge_fw:
                 resp = make_check_firmware(cn).encode("utf-8")
-                self.log(f"31080 Boxtalk ({action}) -> CheckFirmwareUpdate 99.99.99")
+                self.log(f"31080 Boxtalk ({action}, cn={cn or '?'}, rid={rid}) -> CheckFirmwareUpdate 99.99.99")
                 self._emit_event("boxtalk", action)
                 return 200, "application/xml; charset=utf-8", resp
             if not is_selftest:
-                self.log(f"31080 Boxtalk ({action}) -> 200 OK")
+                snippet = " ".join(body.split())[:160]
+                self.log(
+                    f"31080 Boxtalk ({action}, cn={cn or '?'}, rid={rid}, path={path}) -> 200 OK"
+                    + (f" [{snippet}]" if action == "unknown" and snippet else "")
+                )
                 self._emit_event("boxtalk", action)
             return 200, "text/plain; charset=utf-8", b""
 
         if not is_selftest:
-            self.log(f"31080 POST {path} -> 200 {{}}")
+            snippet = " ".join(body.split())[:160]
+            self.log(f"31080 POST {path} -> 200 {{}}" + (f" [{snippet}]" if snippet else ""))
         return 200, "application/json", b"{}"
 
     def render_payload_script(self) -> str:
@@ -672,11 +685,14 @@ class ToonRootRuntime:
         asset_name: str | None,
         status_code: int,
         is_selftest: bool = False,
+        user_agent: str = "",
+        host_header: str = "",
+        listen_port: int | None = None,
     ) -> None:
         """Log payload- of asset-download en werk runtime-events bij."""
         if is_selftest:
             return
-        port_used = self.bound_payload_port or self.payload_port
+        port_used = listen_port or self.bound_payload_port or self.payload_port
         if asset_name is not None:
             if status_code == 200:
                 self.log(f"PAYLOAD-ASSET ({port_used}) geleverd aan {client_ip}: {asset_name}")
@@ -686,7 +702,11 @@ class ToonRootRuntime:
             return
 
         self._mark_payload_delivered()
-        self.log(f"PAYLOAD ({port_used}) geleverd aan {client_ip} op {path}!")
+        extra = ", ".join(p for p in (f"ua={user_agent}" if user_agent else "", f"host={host_header}" if host_header else "") if p)
+        self.log(
+            f"PAYLOAD ({port_used}) geleverd aan {client_ip} op {path}!"
+            + (f" ({extra})" if extra else "")
+        )
         self.set_status(f"Payload geleverd aan {client_ip}! Wacht op /rsrc/log of verbind met SSH.")
         self._emit_event("payload_delivered", client_ip)
 
@@ -725,6 +745,9 @@ class ToonRootRuntime:
 
         def _serve_payload_get(handler: BaseHTTPRequestHandler) -> None:
             is_selftest = handler.headers.get("X-Toon-SelfTest") == "1"
+            ua = (handler.headers.get("User-Agent") or "").strip()
+            host_hdr = (handler.headers.get("Host") or "").strip()
+            srv_port = getattr(handler.server, "server_port", None)
             code, ctype, data, asset_name = runtime.build_payload_response(handler.path)
             try:
                 handler.send_response(code)
@@ -735,7 +758,7 @@ class ToonRootRuntime:
                 handler.wfile.write(data)
                 handler.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-                runtime.log(f"PAYLOAD verzendfout naar {handler.client_address[0]}: {exc}")
+                runtime.log(f"PAYLOAD verzendfout naar {handler.client_address[0]} ({handler.path}): {exc}")
                 return
 
             runtime.record_payload_delivery(
@@ -744,6 +767,9 @@ class ToonRootRuntime:
                 asset_name,
                 code,
                 is_selftest=is_selftest,
+                user_agent=ua,
+                host_header=host_hdr,
+                listen_port=srv_port,
             )
 
         class ServiceCenterHandler(BaseHTTPRequestHandler):
@@ -800,13 +826,18 @@ class ToonRootRuntime:
                     self.headers.get("Content-Length")
                 )
                 if not ok:
+                    runtime.log(
+                        f"31080 HTTP fout ({err_code}) van {self.client_address[0]} op {self.path}: "
+                        f"Content-Length={self.headers.get('Content-Length')!r}"
+                    )
                     self._send_bytes(err_code, "text/plain; charset=utf-8", err_msg)
                     return False, ""
                 if length == 0:
                     return True, ""
                 try:
                     data = self.rfile.read(length)
-                except OSError:
+                except OSError as exc:
+                    runtime.log(f"31080 HTTP leesfout van {self.client_address[0]} op {self.path}: {exc}")
                     return False, ""
                 return True, data.decode("utf-8", errors="replace")
 
@@ -826,17 +857,29 @@ class ToonRootRuntime:
             def do_GET(self):
                 clean_path = (self.path or "/").split("?", 1)[0]
                 norm_path = clean_path.rstrip("/") or "/"
-                user_agent = (self.headers.get("User-Agent") or "").lower()
+                is_selftest = self.headers.get("X-Toon-SelfTest") == "1"
+                raw_ua = (self.headers.get("User-Agent") or "").strip()
+                user_agent = raw_ua.lower()
+                host_hdr = (self.headers.get("Host") or "").strip()
                 if (
                     norm_path == "/payload.sh"
                     or clean_path.startswith("/assets/")
-                    or (norm_path == "/" and user_agent.startswith(("curl/", "wget/")))
+                    or (
+                        norm_path == "/"
+                        and not is_selftest
+                        and (not user_agent or user_agent.startswith(("curl/", "wget/", "libcurl/", "busybox")))
+                    )
                 ):
                     _serve_payload_get(self)
                     return
-                is_selftest = self.headers.get("X-Toon-SelfTest") == "1"
                 code, ctype, data = runtime.dispatch_service_center(
-                    "GET", self.path, "", self.client_address[0], is_selftest=is_selftest
+                    "GET",
+                    self.path,
+                    "",
+                    self.client_address[0],
+                    is_selftest=is_selftest,
+                    user_agent=raw_ua,
+                    host_header=host_hdr,
                 )
                 self._send_bytes(code, ctype, data)
 
@@ -846,14 +889,26 @@ class ToonRootRuntime:
                 if not ok:
                     return
                 code, ctype, data = runtime.dispatch_service_center(
-                    "PUT", self.path, body, self.client_address[0], is_selftest=is_selftest
+                    "PUT",
+                    self.path,
+                    body,
+                    self.client_address[0],
+                    is_selftest=is_selftest,
+                    user_agent=(self.headers.get("User-Agent") or "").strip(),
+                    host_header=(self.headers.get("Host") or "").strip(),
                 )
                 self._send_bytes(code, ctype, data)
 
             def do_DELETE(self):
                 is_selftest = self.headers.get("X-Toon-SelfTest") == "1"
                 code, ctype, data = runtime.dispatch_service_center(
-                    "DELETE", self.path, "", self.client_address[0], is_selftest=is_selftest
+                    "DELETE",
+                    self.path,
+                    "",
+                    self.client_address[0],
+                    is_selftest=is_selftest,
+                    user_agent=(self.headers.get("User-Agent") or "").strip(),
+                    host_header=(self.headers.get("Host") or "").strip(),
                 )
                 self._send_bytes(code, ctype, data)
 
@@ -863,7 +918,13 @@ class ToonRootRuntime:
                 if not ok:
                     return
                 code, ctype, data = runtime.dispatch_service_center(
-                    "POST", self.path, body, self.client_address[0], is_selftest=is_selftest
+                    "POST",
+                    self.path,
+                    body,
+                    self.client_address[0],
+                    is_selftest=is_selftest,
+                    user_agent=(self.headers.get("User-Agent") or "").strip(),
+                    host_header=(self.headers.get("Host") or "").strip(),
                 )
                 self._send_bytes(code, ctype, data)
 

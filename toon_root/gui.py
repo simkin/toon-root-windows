@@ -85,7 +85,7 @@ def build_root_payload(extra_ui: str = "none", auto_switch: bool = False) -> str
         "echo \"Downloading toon_apply_root.sh from "
         + PAYLOAD_BASE_URL_TOKEN
         + "...\" > /qmf/www/rsrc/log\n"
-        "curl -fNks --connect-timeout 3 --max-time 20 "
+        "curl -fNks --connect-timeout 5 --max-time 30 "
         + PAYLOAD_BASE_URL_TOKEN
         + "/assets/toon_apply_root.sh -o /tmp/toon_apply_root.sh >> /qmf/www/rsrc/log 2>&1 || exit 1\n"
         "chmod +x /tmp/toon_apply_root.sh\n"
@@ -114,9 +114,14 @@ EXTRA_UI_INFO: dict[str, str] = {
 
 SSH_CHECK_PAYLOAD = (
     "#!/bin/sh\n"
-    "# Voorbeeld: controleer of dropbear draait en schrijf een markerbestand\n"
+    "iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1\n"
+    "mkdir -p /qmf/www/rsrc\n"
+    "echo \"Diagnose gestart\" > /qmf/www/rsrc/log\n"
+    "ps | grep dropbear >> /qmf/www/rsrc/log\n"
+    "id >> /qmf/www/rsrc/log\n"
     "ps | grep dropbear > /tmp/toon_root_check.txt\n"
     "id >> /tmp/toon_root_check.txt\n"
+    "echo \"### Reached End Of Job ###\" >> /qmf/www/rsrc/log\n"
 )
 
 CREDITS_REPOS = [
@@ -175,7 +180,7 @@ def build_payload_timeout_guidance(
         )
         return (
             "warn",
-            f"GetUpgrade op :31080 is ontvangen ({fw_tag}, <5.x), maar Toon haalde {payload_url} na 50s niet op.\n"
+            f"GetUpgrade op :31080 is ontvangen ({fw_tag}, <5.x), maar Toon haalde {payload_url} na 60s niet op.\n"
             f"{port_hint}\n"
             "• Tik op Toon op Instellingen -> Software. Reageert Toon niet meer? Haal Toon 10s van de stroom en zet op travelrouters (bijv. GL.iNet) AP Isolation + DNS Rebinding Protection UIT en haal WAN los.",
             ("fw", "router", "selftest"),
@@ -202,7 +207,7 @@ def build_payload_timeout_guidance(
 
     return (
         "warn",
-        f"GetUpgrade verstuurd, maar de Toon haalt de payload op {payload_url} na 50s nog niet op.\n"
+        f"GetUpgrade verstuurd, maar de Toon haalt de payload op {payload_url} na 60s nog niet op.\n"
         "• Klik op 'Windows Firewall Openzetten' en schakel een eventuele aparte antivirus-firewall tijdelijk uit.\n"
         "• Zet Client/AP Isolation en DNS Rebinding Protection op de router uit en haal bij internet op de router tijdelijk WAN los.",
         ("fw", "router", "recovery"),
@@ -2289,9 +2294,9 @@ class ToonRootGUI:
 
             if stage == "dns" and not self._stage_state["dns"]:
                 self._show_live_alert(
-                    f"Nog geen DNS-verzoek van de Toon ontvangen.\n"
-                    f"1) Verbind de Toon met het test-Wi-Fi (2.4 GHz voor Toon 1).\n"
-                    f"2) Controleer in je router-instellingen of DHCP DNS staat ingesteld op {laptop_ip} (zonder secundaire DNS).",
+                    f"Nog geen DNS-verzoek van de Toon ontvangen (na 35s).\n"
+                    f"1) Verbind de Toon met het test-Wi-Fi (2.4 GHz voor Toon 1; na herstart kan verbinden 30-60s duren).\n"
+                    f"2) Controleer in je router-instellingen of DHCP DNS staat ingesteld op {laptop_ip} (zonder secundaire DNS) en op travelrouters DNS Rebinding Protection uitstaat.",
                     level="warn",
                     actions=("router", "selftest"),
                 )
@@ -2339,7 +2344,7 @@ class ToonRootGUI:
                     actions=("recovery",) if fw_arch.lower() != "qb2" else (),
                 )
                 self.set_status(f"Wacht op payload-ophalen ({fw_tag or 'Toon'}) — tot ~60s...")
-                self._schedule_stage_watchdog("payload", delay_ms=35000)
+                self._schedule_stage_watchdog("payload", delay_ms=45000)
                 return
 
             if stage == "payload" and not rt.payload_delivered:
@@ -3800,7 +3805,7 @@ class ToonRootGUI:
                 self._set_step_state("toon_contact", "active")
                 if not self._stage_state["upgrade"] and not self._stage_state["activation_done"]:
                     self._clear_live_alert()
-                    self._schedule_stage_watchdog("upgrade", delay_ms=15000)
+                    self._schedule_stage_watchdog("upgrade", delay_ms=25000)
             elif event_name in ("activation_info", "register_quby", "boxtalk"):
                 self._stage_state["sc"] = True
                 if event_name in ("activation_info", "register_quby"):
@@ -3823,7 +3828,7 @@ class ToonRootGUI:
                     self._cancel_payload_watchdog()
                 elif not self._stage_state["upgrade"] and not self._stage_state["activation_done"]:
                     self._clear_live_alert()
-                    self._schedule_stage_watchdog("upgrade", delay_ms=15000)
+                    self._schedule_stage_watchdog("upgrade", delay_ms=25000)
             elif event_name == "upgrade_sent":
                 self._stage_state["sc"] = True
                 self._stage_state["upgrade"] = True
@@ -3891,14 +3896,17 @@ class ToonRootGUI:
 
         def _poll() -> None:
             seen_lines: list[str] = []
+            saw_log = False
+            conn_err_logged = False
             url = f"http://{toon_ip}/rsrc/log"
-            self._append_log(f"Start live polling van Toon root-log op {url} ...")
-            for _ in range(90):
+            self._append_log(f"Start live polling van Toon root-log op {url} (max ~180s) ...")
+            for idx in range(120):
                 if stop_evt.is_set() or self._is_closing:
                     return
                 try:
                     resp = requests.get(url, timeout=1.5)
                     if resp.status_code == 200 and resp.text:
+                        saw_log = True
                         lines = [ln for ln in resp.text.splitlines() if ln.strip()]
                         if len(lines) < len(seen_lines):
                             seen_lines = []
@@ -3908,22 +3916,51 @@ class ToonRootGUI:
                         seen_lines = lines
                         joined = resp.text
                         if "Finished fixing files" in joined or "### Reached End Of Job ###" in joined:
+                            is_rooted = "Finished fixing files" in joined or "Your Toon is rooted" in joined
+                            is_diag = "Diagnose gestart" in joined
+
                             def _done_ui() -> None:
                                 self._stage_state["payload_done"] = True
                                 self._set_step_state("payload", "done")
-                                self._set_live_check(
-                                    "toon_log",
-                                    True,
-                                    f"5. Toon afgerond! SSH: ssh root@{toon_ip} (wachtwoord: toon)",
-                                )
-                                self._show_live_alert(
-                                    f"Klaar! Je Toon ({toon_ip}) is succesvol geroot. "
-                                    "Je kunt nu verbinden via 'Open SSH' (root / toon) en daarna op 'Stop Alles' klikken.",
-                                    level="info",
-                                )
-                                self.set_status(
-                                    f"Toon root-script afgerond! Verbind via ssh root@{toon_ip} (wachtwoord: toon)."
-                                )
+                                if is_rooted:
+                                    self._set_live_check(
+                                        "toon_log",
+                                        True,
+                                        f"5. Toon afgerond! SSH: ssh root@{toon_ip} (wachtwoord: toon)",
+                                    )
+                                    self._show_live_alert(
+                                        f"Klaar! Je Toon ({toon_ip}) is succesvol geroot. "
+                                        "Je kunt nu verbinden via 'Open SSH' (root / toon) en daarna op 'Stop Alles' klikken.",
+                                        level="info",
+                                    )
+                                    self.set_status(
+                                        f"Toon root-script afgerond! Verbind via ssh root@{toon_ip} (wachtwoord: toon)."
+                                    )
+                                elif is_diag:
+                                    self._set_live_check(
+                                        "toon_log",
+                                        True,
+                                        f"5. Diagnose-payload afgerond ({toon_ip}) — bekijk Live Logs",
+                                    )
+                                    self._show_live_alert(
+                                        f"Diagnose-payload uitgevoerd op {toon_ip}! Bekijk Tab 4 (Live Logs) voor de uitvoer.",
+                                        level="info",
+                                    )
+                                    self.set_status(f"Diagnose-payload afgerond op {toon_ip}.")
+                                else:
+                                    self._set_live_check(
+                                        "toon_log",
+                                        True,
+                                        f"5. Test-payload geslaagd op {toon_ip}! Kies nu Root-payload",
+                                    )
+                                    self._show_live_alert(
+                                        f"Test-payload geslaagd op Toon ({toon_ip})! De injectie werkt.\n"
+                                        "Klik nu hieronder op 'Root-payload (Toon 1 & 2, zelfvoorzienend)' en ga op Toon opnieuw naar Instellingen -> Software om echt te rooten.",
+                                        level="info",
+                                    )
+                                    self.set_status(
+                                        f"Test-payload geslaagd ({toon_ip}) — klik nu op 'Root-payload' en herhaal Instellingen -> Software."
+                                    )
 
                             self._safe_ui(_done_ui)
                             return
@@ -3939,8 +3976,10 @@ class ToonRootGUI:
                             self._safe_ui(
                                 lambda txt=phase_text: self._set_live_check("toon_log", False, txt)
                             )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if not conn_err_logged and idx >= 3 and not saw_log:
+                        conn_err_logged = True
+                        self._append_log(f"[INFO] Wacht tot Toon-webserver op {url} reageert ({exc})...")
                 stop_evt.wait(1.5)
 
             if not stop_evt.is_set() and not self._is_closing:
@@ -3988,7 +4027,40 @@ class ToonRootGUI:
             self._set_step_state("toon_contact", "active")
             if not self._stage_state["sc"]:
                 self._clear_live_alert()
-                self._schedule_stage_watchdog("sc", delay_ms=15000)
+                self._schedule_stage_watchdog("sc", delay_ms=25000)
+
+        self._safe_ui(_update)
+
+    def _on_dns_aws_iot(self, client_ip: str, domain: str) -> None:
+        if self._selftest_busy and (
+            client_ip == "127.0.0.1"
+            or (self.dns_server is not None and client_ip == self.dns_server.target_ip)
+        ):
+            return
+
+        def _update() -> None:
+            if self._stage_state["dns"] or self._stage_state["sc"]:
+                return
+            self._stage_state["dns"] = True
+            if not self._detected_toon_ip and is_valid_ipv4(client_ip):
+                self._detected_toon_ip = client_ip
+                self.toon_ssh_var.set(f"Toon IP: {client_ip}  |  SSH na root: ssh root@{client_ip} (wachtwoord: toon)")
+                self.btn_copy_ssh.configure(state="normal")
+                self.btn_open_ssh.configure(state="normal")
+            self._set_live_check(
+                "dns",
+                True,
+                f"1. Toon gebruikt jouw DNS ({client_ip} -> AWS IoT {domain} geblokkeerd)",
+            )
+            self._set_step_state("toon_contact", "active")
+            self._show_live_alert(
+                f"Toon ({client_ip}) gebruikt jouw DNS, maar zoekt AWS IoT ({domain}) i.p.v. feed.hae.int — dit wijst meestal op 5.xx.100 firmware.\n"
+                "• Ga op Toon naar Instellingen -> Software om te kijken of hij toch contact opneemt.\n"
+                "• Blijft :31080 uit? Zet Toon 2 dan terug naar 4.9.x recovery (of gebruik ToonRooter op Toon 1).",
+                level="info",
+                actions=("recovery",),
+            )
+            self._schedule_stage_watchdog("sc", delay_ms=25000)
 
         self._safe_ui(_update)
 
@@ -4103,6 +4175,7 @@ class ToonRootGUI:
                 upstream_dns=upstream_dns,
                 log_fn=self._append_log,
                 on_toon_ip_fn=self._on_dns_toon_ip,
+                on_aws_iot_fn=self._on_dns_aws_iot,
             )
             self.toon_runtime = ToonRootRuntime(
                 laptop_ip=laptop_ip,
@@ -4132,7 +4205,7 @@ class ToonRootGUI:
             self.btn_stop.configure(state="normal")
             self.btn_selftest.configure(state="normal")
             self._set_step_state("servers", "done")
-            self._schedule_stage_watchdog("dns", delay_ms=25000)
+            self._schedule_stage_watchdog("dns", delay_ms=35000)
             self.set_status(
                 f"Actief op {laptop_ip} (DNS :53, Service Center :31080, Payload :{payload_port}) — verbind Toon met test-Wi-Fi."
             )
