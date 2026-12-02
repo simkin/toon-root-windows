@@ -102,14 +102,14 @@ Kies bovenaan één van de twee opties:
 
 Alle benodigde root-scripts in deze repo zijn herschreven in POSIX `sh` voor BusyBox op de Toon (op basis van de community-documentatie):
 
-- [toon_root/dns_server.py](toon_root/dns_server.py) — kleine pure-Python UDP DNS-server (`feed.hae.int` → laptop-IP, AWS IoT → `0.0.0.0`, rest asynchroon doorgestuurd met lusbeveiliging).
-- [toon_root/protocol.py](toon_root/protocol.py) & [toon_root/http_servers.py](toon_root/http_servers.py) — fake Service Center (`31080`, JWT/Boxtalk/`GetUpgrade`/`RegisterQuby`) + Payload/Asset-webserver (standaard gedeeld op `31080`). Zorgt ook voor Unix LF-regeleindes en caching in `%USERPROFILE%\.toon_root_cache`.
-- [toon_root/network_utils.py](toon_root/network_utils.py), [toon_root/unifi_client.py](toon_root/unifi_client.py) & [toon_root/profile_store.py](toon_root/profile_store.py) — Windows-netwerk-/poort-/firewallchecks, UniFi Local/Cloud VLAN- en Wi-Fi-automatisering en DPAPI-profielopslag.
-- [toon_root/assets/toon_apply_root.sh](toon_root/assets/toon_apply_root.sh) — installeert vanaf je eigen laptop-server `dropbear` (voor Toon 1 `qb2` of Toon 2 `nxt`), zet wachtwoord `toon`, schakelt Quby-VPN en telemetrie uit, werkt `/etc/chrony.conf`, `/etc/hosts`, CA-certificaten en ToonStore bij, en installeert de helperdaemon.
+- [toon_root/dns_server.py](toon_root/dns_server.py) — kleine pure-Python UDP DNS-server (`feed.hae.int` & `r.t` / `r.t.*` → laptop-IP, AWS IoT → `0.0.0.0`, rest asynchroon doorgestuurd met lusbeveiliging).
+- [toon_root/protocol.py](toon_root/protocol.py) & [toon_root/http_servers.py](toon_root/http_servers.py) — fake Service Center (`31080`, JWT/Boxtalk/`GetUpgrade`/`RegisterQuby`) + Payload/Asset-webserver (standaard op poort `80` voor de 16-teken `7.;curl r.t|sh;;`-opdracht, met fallback naar `31080`). Zorgt ook voor Unix LF-regeleindes en caching in `%USERPROFILE%\.toon_root_cache`.
+- [toon_root/network_utils.py](toon_root/network_utils.py), [toon_root/unifi_client.py](toon_root/unifi_client.py), [toon_root/profile_store.py](toon_root/profile_store.py) & [toon_root/updater.py](toon_root/updater.py) — Windows-netwerk-/poort-/firewallchecks, live `Test Root (Bewijs)` SSH-probe, hostname-gebonden `~/.ssh/config`, UniFi Local/Cloud VLAN- en Wi-Fi-automatisering, DPAPI-profielopslag en GitHub Release zelf-update.
+- [toon_root/assets/toon_apply_root.sh](toon_root/assets/toon_apply_root.sh) — installeert vanaf je eigen laptop-server `dropbear` (voor Toon 1 `qb2` of Toon 2 `nxt`), zet wachtwoord `toon`, schakelt Quby-VPN en telemetrie uit (met pauzeren van `happ_scsync` voor behoud van activatie), opent `iptables` (`22`/`80`), werkt `/etc/chrony.conf`, `/etc/hosts`, CA-certificaten en ToonStore bij, en installeert de helperdaemon (met idempotente `/tmp/toon_root_done`-beveiliging).
 - [toon_root/assets/tsc_helper.sh](toon_root/assets/tsc_helper.sh) — beknopte `/usr/bin/tsc`-daemon voor `/tmp/tsc.command` (ToonStore installatie/verwijdering, Toon 2 sensoren naar `/qmf/www/tsc/sensors`, SSH-firewallbewaking).
 - De overige binaire/statische assets in [toon_root/assets/](toon_root/assets/) zijn de twee `dropbear_*.ipk`-pakketten, `toonstore.tar.gz` (`5.2.3`), `freetoon.tar.gz` (`1.0.9`), `retoon.tar.gz` (`1.0.18`) en `cacert.pem`.
 
-Voor het draaien van de **45 unit tests**:
+Voor het draaien van de **47 unit tests**:
 
 ```powershell
 python -B -m unittest discover -s tests -v
@@ -124,5 +124,6 @@ Deze tool bouwt voort op het werk en onderzoek van de Toon-community:
 - **timkoers/Root-A-Toon** — oorspronkelijke Service Center-injectie en `dropbear`-pakketten: [https://github.com/timkoers/Root-A-Toon](https://github.com/timkoers/Root-A-Toon)
 - **ToonSoftwareCollective/Root-A-Toon-USB-Stick** — activatieflow, `/rsrc/log`-feedback en Toon 1/2-documentatie: [https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick](https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick)
 - **ToonSoftwareCollective/Root-A-Toon** — ToonStore en het Toon-mod-ecosysteem: [https://github.com/ToonSoftwareCollective/Root-A-Toon](https://github.com/ToonSoftwareCollective/Root-A-Toon)
+- **ToonSoftwareCollective/update-rooted** — interactief en veilig firmware upgraden op een al geroote Toon via SSH: [https://github.com/ToonSoftwareCollective/update-rooted](https://github.com/ToonSoftwareCollective/update-rooted)
 - **ToonSoftwareCollective/freetoon** (gebaseerd op werk van IerlandFan & `ToonzDev/freetoon-lvgl`) — FreeToon launcher & moderne C/LVGL-interface: [https://github.com/ToonSoftwareCollective/freetoon](https://github.com/ToonSoftwareCollective/freetoon) & [https://github.com/ToonzDev/freetoon-lvgl](https://github.com/ToonzDev/freetoon-lvgl)
 - **ToonSoftwareCollective/ReToon** (`ReToon-images`) — ReToon Home Assistant wandpaneel-OS: [https://github.com/ToonSoftwareCollective/ReToon](https://github.com/ToonSoftwareCollective/ReToon) & [https://github.com/ToonSoftwareCollective/ReToon-images](https://github.com/ToonSoftwareCollective/ReToon-images)
