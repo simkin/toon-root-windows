@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from toon_root.network_utils import (
     TOON_SSH_LEGACY_OPTS,
+    ToonRootProof,
     check_windows_firewall_rules,
     ensure_toon_ssh_config,
     find_free_port,
@@ -17,8 +18,10 @@ from toon_root.network_utils import (
     is_valid_ipv4,
     parse_payload_port,
     parse_port,
+    probe_ssh_banner,
     resolve_bind_ip,
     resolve_dns_bind_ip,
+    run_toon_ssh_probe,
     suggest_static_ip_in_subnet,
     validate_subnet_cidr,
 )
@@ -246,21 +249,80 @@ class NetworkUtilsTests(unittest.TestCase):
             existing = "Host nas\n    HostName 192.168.1.5\n"
             (ssh_dir / "config").write_text(existing, encoding="utf-8")
 
-            cfg_path = ensure_toon_ssh_config("192.168.8.171", ssh_dir=ssh_dir)
+            cfg_path = ensure_toon_ssh_config(
+                "192.168.8.171",
+                ssh_dir=ssh_dir,
+                hostnames=("toon", "qb-659916001600-1832A06REV"),
+            )
             text1 = cfg_path.read_text(encoding="utf-8")
             self.assertIn("Host nas\n    HostName 192.168.1.5", text1)
             self.assertIn("# BEGIN TOON-ROOT 192.168.8.171", text1)
+            self.assertIn("# BEGIN TOON-ROOT-HOSTS", text1)
+            self.assertIn("Host toon toon.* qb-659916001600-1832A06REV qb-659916001600-1832A06REV.*", text1)
             self.assertIn("MACs +hmac-sha1,hmac-md5", text1)
             self.assertIn("Ciphers +aes128-cbc,3des-cbc", text1)
 
             # Idempotent bij herhaald opslaan (geen dubbel blok)
-            ensure_toon_ssh_config("192.168.8.171", ssh_dir=ssh_dir)
+            ensure_toon_ssh_config("192.168.8.171", ssh_dir=ssh_dir, hostnames=("toon",))
             text2 = cfg_path.read_text(encoding="utf-8")
             self.assertEqual(text2.count("# BEGIN TOON-ROOT 192.168.8.171"), 1)
+            self.assertEqual(text2.count("# BEGIN TOON-ROOT-HOSTS"), 1)
             self.assertIn("HostKeyAlgorithms=+ssh-rsa", TOON_SSH_LEGACY_OPTS)
 
             with self.assertRaises(ValueError):
                 ensure_toon_ssh_config("niet-een-ip", ssh_dir=ssh_dir)
+
+    def test_run_toon_ssh_probe_parses_proof_and_handles_failures(self):
+        invalid = run_toon_ssh_probe("slecht-ip")
+        self.assertFalse(invalid.ssh_reachable)
+        self.assertIn("Ongeldig", invalid.error)
+
+        with patch("toon_root.network_utils.probe_ssh_banner", return_value=(False, "Connection refused")):
+            unreach = run_toon_ssh_probe("192.168.8.171")
+        self.assertFalse(unreach.ssh_reachable)
+        self.assertIn("Poort 22", unreach.error)
+
+        ok_proc = MagicMock(
+            returncode=0,
+            stdout=(
+                "UID=0\n"
+                "ARCH=nxt\n"
+                "VER=4.9.124\n"
+                "DROPBEAR=1757 root 1234 S /usr/sbin/dropbear\n"
+                "TSC_PROC=1888 root 900 S /usr/bin/tsc\n"
+                "TSC_BIN=yes\n"
+                "TOONSTORE=yes\n"
+                "ACTIVATED=yes\n"
+                "IPTABLES_22=yes\n"
+                "ROOT_FREE_KB=45120\n"
+                "DATA_FREE_KB=32768\n"
+                "INET=ok\n"
+            ),
+            stderr="",
+        )
+        with patch("toon_root.network_utils.probe_ssh_banner", return_value=(True, "SSH-2.0-dropbear_2014.66")), patch(
+            "toon_root.network_utils.subprocess.run", return_value=ok_proc
+        ):
+            proof = run_toon_ssh_probe("192.168.8.171", check_internet=True)
+        self.assertIsInstance(proof, ToonRootProof)
+        self.assertTrue(proof.ssh_reachable)
+        self.assertTrue(proof.root_login_ok)
+        self.assertEqual(proof.arch, "nxt")
+        self.assertEqual(proof.firmware, "4.9.124")
+        self.assertTrue(proof.dropbear_running)
+        self.assertTrue(proof.tsc_installed and proof.tsc_running)
+        self.assertTrue(proof.toonstore_installed)
+        self.assertTrue(proof.activated_persisted)
+        self.assertTrue(proof.iptables_22_persisted)
+        self.assertEqual(proof.root_free_kb, 45120)
+        self.assertTrue(proof.internet_ok)
+
+        bad_sock = MagicMock()
+        bad_sock.__enter__.return_value.recv.return_value = b"SSH-2.0-dropbear_2014.66\r\n"
+        with patch("toon_root.network_utils.socket.create_connection", return_value=bad_sock):
+            b_ok, b_txt = probe_ssh_banner("192.168.8.171")
+        self.assertTrue(b_ok)
+        self.assertEqual(b_txt, "SSH-2.0-dropbear_2014.66")
 
 
 if __name__ == "__main__":

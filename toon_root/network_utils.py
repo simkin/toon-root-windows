@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import ctypes
 import ipaddress
 import os
@@ -10,6 +11,7 @@ import re
 import socket
 import struct
 import subprocess
+import tempfile
 
 
 def is_valid_ipv4(value: str) -> bool:
@@ -409,8 +411,44 @@ TOON_SSH_LEGACY_OPTIONS: tuple[tuple[str, str], ...] = (
 TOON_SSH_LEGACY_OPTS = " ".join(f"-o {k}={v}" for k, v in TOON_SSH_LEGACY_OPTIONS)
 
 
-def ensure_toon_ssh_config(toon_ip: str, ssh_dir: str | Path | None = None) -> Path:
-    """Schrijf of ververs een Host-blok voor alleen dit Toon-IP in ~/.ssh/config."""
+def _upsert_ssh_config_block(
+    existing: str,
+    begin_marker: str,
+    end_marker: str,
+    block_lines: list[str],
+) -> str:
+    block_text = "\n".join([begin_marker, *block_lines, end_marker])
+    pattern = re.compile(
+        rf"^{re.escape(begin_marker)}\r?\n.*?^{re.escape(end_marker)}\r?\n?",
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    if pattern.search(existing):
+        return pattern.sub(block_text + "\n", existing, count=1)
+    trimmed = existing.rstrip("\r\n")
+    return f"{trimmed}\n\n{block_text}\n" if trimmed else f"{block_text}\n"
+
+
+def _sanitize_ssh_host_tokens(hostnames: tuple[str, ...] | list[str]) -> list[str]:
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for raw in hostnames:
+        h = (raw or "").strip()
+        if not h or not re.match(r"^[A-Za-z0-9._-]+$", h):
+            continue
+        for candidate in (h, f"{h}.*") if "." not in h else (h,):
+            low = candidate.lower()
+            if low not in seen:
+                seen.add(low)
+                tokens.append(candidate)
+    return tokens
+
+
+def ensure_toon_ssh_config(
+    toon_ip: str,
+    ssh_dir: str | Path | None = None,
+    hostnames: tuple[str, ...] | list[str] = ("toon",),
+) -> Path:
+    """Schrijf of ververs een Host-blok voor dit Toon-IP (en optionele hostnamen) in ~/.ssh/config."""
     ip = (toon_ip or "").strip()
     if not is_valid_ipv4(ip):
         raise ValueError(f"Ongeldig Toon IPv4-adres: '{toon_ip}'")
@@ -419,30 +457,212 @@ def ensure_toon_ssh_config(toon_ip: str, ssh_dir: str | Path | None = None) -> P
     target_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = target_dir / "config"
 
-    begin_marker = f"# BEGIN TOON-ROOT {ip}"
-    end_marker = f"# END TOON-ROOT {ip}"
-    block_lines = [
-        begin_marker,
-        f"Host {ip}",
-        f"    HostName {ip}",
-        "    User root",
-        *(f"    {k} {v}" for k, v in TOON_SSH_LEGACY_OPTIONS),
-        end_marker,
-    ]
-    block_text = "\n".join(block_lines)
-
     existing = cfg_path.read_text(encoding="utf-8", errors="replace") if cfg_path.is_file() else ""
-    pattern = re.compile(
-        rf"^{re.escape(begin_marker)}\r?\n.*?^{re.escape(end_marker)}\r?\n?",
-        flags=re.MULTILINE | re.DOTALL,
+    legacy_lines = [f"    {k} {v}" for k, v in TOON_SSH_LEGACY_OPTIONS]
+
+    updated = _upsert_ssh_config_block(
+        existing,
+        f"# BEGIN TOON-ROOT {ip}",
+        f"# END TOON-ROOT {ip}",
+        [f"Host {ip}", f"    HostName {ip}", "    User root", *legacy_lines],
     )
-    if pattern.search(existing):
-        updated = pattern.sub(block_text + "\n", existing, count=1)
-    else:
-        trimmed = existing.rstrip("\r\n")
-        updated = f"{trimmed}\n\n{block_text}\n" if trimmed else f"{block_text}\n"
+
+    host_tokens = _sanitize_ssh_host_tokens(hostnames)
+    if host_tokens:
+        # Zonder HostName zodat thuis-DNS naar het nieuwe thuis-Wi-Fi IP kan wijzen
+        updated = _upsert_ssh_config_block(
+            updated,
+            "# BEGIN TOON-ROOT-HOSTS",
+            "# END TOON-ROOT-HOSTS",
+            [f"Host {' '.join(host_tokens)}", "    User root", *legacy_lines],
+        )
 
     tmp_path = cfg_path.with_name("config.tmp")
     tmp_path.write_text(updated, encoding="utf-8")
     tmp_path.replace(cfg_path)
     return cfg_path
+
+
+@dataclass(frozen=True)
+class ToonRootProof:
+    """Gestructureerd bewijs uit live SSH-verificatie en pre-update veiligheidschecks."""
+
+    toon_ip: str
+    ssh_reachable: bool = False
+    ssh_banner: str = ""
+    root_login_ok: bool = False
+    uid: str = ""
+    arch: str = ""
+    firmware: str = ""
+    dropbear_running: bool = False
+    tsc_installed: bool = False
+    tsc_running: bool = False
+    toonstore_installed: bool = False
+    activated_persisted: bool = False
+    iptables_22_persisted: bool = False
+    root_free_kb: int = 0
+    data_free_kb: int = 0
+    internet_ok: bool | None = None
+    raw_output: str = ""
+    error: str = ""
+
+
+def probe_ssh_banner(toon_ip: str, port: int = 22, timeout: float = 3.0) -> tuple[bool, str]:
+    """Controleer of TCP-poort 22 openstaat op Toon en lees de SSH-banner."""
+    ip = (toon_ip or "").strip()
+    if not is_valid_ipv4(ip):
+        return False, "Ongeldig IPv4-adres"
+    try:
+        with socket.create_connection((ip, int(port)), timeout=float(timeout)) as sock:
+            sock.settimeout(float(timeout))
+            raw = sock.recv(256)
+        banner = raw.decode("utf-8", errors="replace").strip()
+        if not banner:
+            return True, "TCP/22 open (lege SSH-banner)"
+        return True, banner.splitlines()[0]
+    except OSError as exc:
+        return False, str(exc)
+
+
+def _build_toon_probe_script(*, check_internet: bool = False) -> str:
+    lines = [
+        "echo UID=$(id -u 2>/dev/null)",
+        "ARCH=$(grep -q nxt /etc/opkg/arch.conf 2>/dev/null && echo nxt || echo qb2)",
+        "echo ARCH=$ARCH",
+        "VER=$(opkg list-installed \"base-${ARCH}-*\" 2>/dev/null | sed -n 's/.* - \\([0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*\\).*/\\1/p' | head -n 1)",
+        "[ -z \"$VER\" ] && [ -f /HCBv2/etc/qmf_release.xml ] && VER=$(sed -n 's/.*<version>\\([0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*\\)<.*/\\1/p' /HCBv2/etc/qmf_release.xml | head -n 1)",
+        "echo VER=${VER:-unknown}",
+        "echo DROPBEAR=$(ps | grep '[d]ropbear' | head -n 1 | tr '\\t' ' ')",
+        "echo TSC_PROC=$(ps | grep '[t]sc' | head -n 1 | tr '\\t' ' ')",
+        "echo TSC_BIN=$([ -x /usr/bin/tsc ] && echo yes || echo no)",
+        "echo TOONSTORE=$([ -d /qmf/qml/apps/toonstore ] || [ -L /qmf/qml/apps/toonstore ] && echo yes || echo no)",
+        "echo ACTIVATED=$(grep -q '<activated> *1 *</activated>' /qmf/config/config_happ_scsync.xml 2>/dev/null && echo yes || echo no)",
+        "echo IPTABLES_22=$(grep -q -- '--dport 22 -j ACCEPT' /etc/default/iptables.conf 2>/dev/null && echo yes || echo no)",
+        "echo ROOT_FREE_KB=$(df -k / 2>/dev/null | tail -n 1 | awk '{print $4}')",
+        "echo DATA_FREE_KB=$(df -k /mnt/data 2>/dev/null | tail -n 1 | awk '{print $4}')",
+    ]
+    if check_internet:
+        lines.append(
+            "curl -fNks --connect-timeout 4 --max-time 6 -I https://raw.githubusercontent.com/ToonSoftwareCollective/update-rooted/main/update-rooted.sh >/dev/null 2>&1 && echo INET=ok || echo INET=fail"
+        )
+    return "; ".join(lines)
+
+
+def _safe_int(raw: str) -> int:
+    try:
+        return int((raw or "").strip())
+    except ValueError:
+        return 0
+
+
+def run_toon_ssh_probe(
+    toon_ip: str,
+    *,
+    check_internet: bool = False,
+    timeout: float = 10.0,
+) -> ToonRootProof:
+    """Log niet-interactief als root in op Toon (met wachtwoord 'toon') en verzamel bewijs."""
+    ip = (toon_ip or "").strip()
+    if not is_valid_ipv4(ip):
+        return ToonRootProof(toon_ip=ip, error=f"Ongeldig Toon IPv4-adres: '{toon_ip}'")
+
+    banner_ok, banner = probe_ssh_banner(ip, port=22, timeout=min(3.5, float(timeout)))
+    if not banner_ok:
+        return ToonRootProof(
+            toon_ip=ip,
+            ssh_reachable=False,
+            ssh_banner=banner,
+            error=f"Poort 22 (SSH) op {ip} niet bereikbaar: {banner}",
+        )
+
+    remote_script = _build_toon_probe_script(check_internet=check_internet)
+    null_known_hosts = "NUL" if os.name == "nt" else "/dev/null"
+    ssh_cmd = [
+        "ssh",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        f"UserKnownHostsFile={null_known_hosts}",
+        "-o",
+        "BatchMode=no",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "NumberOfPasswordPrompts=1",
+    ]
+    for opt_k, opt_v in TOON_SSH_LEGACY_OPTIONS:
+        ssh_cmd.extend(["-o", f"{opt_k}={opt_v}"])
+    ssh_cmd.extend([f"root@{ip}", remote_script])
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            if os.name == "nt":
+                askpass = Path(tmpdir) / "askpass.bat"
+                askpass.write_text("@echo off\r\necho toon\r\n", encoding="ascii")
+            else:
+                askpass = Path(tmpdir) / "askpass.sh"
+                askpass.write_text("#!/bin/sh\necho toon\n", encoding="utf-8")
+                os.chmod(askpass, 0o700)
+
+            env = dict(
+                os.environ,
+                SSH_ASKPASS=str(askpass),
+                SSH_ASKPASS_REQUIRE="force",
+                DISPLAY="dummy:0",
+            )
+            proc = subprocess.run(
+                ssh_cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=float(timeout),
+                check=False,
+                creationflags=creationflags,
+            )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return ToonRootProof(
+            toon_ip=ip,
+            ssh_reachable=True,
+            ssh_banner=banner,
+            error=f"Kon Windows ssh niet uitvoeren: {exc}",
+        )
+
+    stdout = proc.stdout or ""
+    stderr = (proc.stderr or "").strip()
+    kv: dict[str, str] = {}
+    for line in stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+
+    uid_val = kv.get("UID", "")
+    root_ok = proc.returncode == 0 and uid_val == "0"
+    err_msg = ""
+    if not root_ok:
+        err_msg = stderr or f"SSH gaf code {proc.returncode} (uid={uid_val or '?'})"
+
+    inet_val = kv.get("INET")
+    inet_bool = None if inet_val is None else (inet_val == "ok")
+
+    return ToonRootProof(
+        toon_ip=ip,
+        ssh_reachable=True,
+        ssh_banner=banner,
+        root_login_ok=root_ok,
+        uid=uid_val,
+        arch=kv.get("ARCH", ""),
+        firmware=kv.get("VER", ""),
+        dropbear_running=bool(kv.get("DROPBEAR")),
+        tsc_installed=(kv.get("TSC_BIN") == "yes"),
+        tsc_running=bool(kv.get("TSC_PROC")),
+        toonstore_installed=(kv.get("TOONSTORE") == "yes"),
+        activated_persisted=(kv.get("ACTIVATED") == "yes"),
+        iptables_22_persisted=(kv.get("IPTABLES_22") == "yes"),
+        root_free_kb=_safe_int(kv.get("ROOT_FREE_KB", "")),
+        data_free_kb=_safe_int(kv.get("DATA_FREE_KB", "")),
+        internet_ok=inet_bool,
+        raw_output=stdout.strip(),
+        error=err_msg,
+    )

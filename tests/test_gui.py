@@ -319,10 +319,72 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertIn("MACs +hmac-sha1,hmac-md5", ssh_cfg)
                     self.assertIn("Ciphers +aes128-cbc,3des-cbc", ssh_cfg)
 
-                    # Firmware-update dialoog opent veilig en toont optionele SSH-knop
+                    # Firmware-update dialoog, pre-update blockers en live Test Root (Bewijs)
                     self.assertEqual(str(gui.btn_fw_update.cget("state")), "normal")
+                    self.assertEqual(str(gui.btn_test_root.cget("state")), "normal")
                     gui._show_firmware_update_dialog()
                     root.update()
+
+                    from toon_root.network_utils import ToonRootProof
+
+                    good_proof = ToonRootProof(
+                        toon_ip="192.168.99.55",
+                        ssh_reachable=True,
+                        ssh_banner="SSH-2.0-dropbear_2014.66",
+                        root_login_ok=True,
+                        uid="0",
+                        arch="nxt",
+                        firmware="4.9.124",
+                        dropbear_running=True,
+                        tsc_installed=True,
+                        tsc_running=True,
+                        toonstore_installed=True,
+                        activated_persisted=True,
+                        iptables_22_persisted=True,
+                        root_free_kb=45000,
+                        data_free_kb=32000,
+                        internet_ok=True,
+                    )
+                    can_go, lines_ok, blockers_ok = gui._format_root_proof_report(
+                        good_proof, require_internet=True, servers_running=False
+                    )
+                    self.assertTrue(can_go)
+                    self.assertEqual(blockers_ok, [])
+                    self.assertTrue(any("uid=0" in ln for ln in lines_ok))
+
+                    # Pre-update blockers moeten starten tegenhouden bij draaiende DNS, geen internet of weinig schijfruimte
+                    blocked_srv, _, b_srv = gui._format_root_proof_report(
+                        good_proof, require_internet=True, servers_running=True
+                    )
+                    self.assertFalse(blocked_srv)
+                    self.assertTrue(any("Lokale root-servers" in b for b in b_srv))
+
+                    low_disk_inet_bad = ToonRootProof(
+                        toon_ip="192.168.99.55",
+                        ssh_reachable=True,
+                        ssh_banner="SSH-2.0-dropbear_2014.66",
+                        root_login_ok=True,
+                        uid="0",
+                        arch="nxt",
+                        firmware="4.9.124",
+                        root_free_kb=4096,
+                        internet_ok=False,
+                    )
+                    can_bad, _, b_bad = gui._format_root_proof_report(
+                        low_disk_inet_bad, require_internet=True, servers_running=False
+                    )
+                    self.assertFalse(can_bad)
+                    self.assertEqual(len(b_bad), 2)
+
+                    with patch("toon_root.gui.run_toon_ssh_probe", return_value=good_proof):
+                        gui._show_test_root_dialog()
+                        deadline = time.monotonic() + 2.0
+                        while "[ROOT BEWIJS]" not in gui.log_box.get("1.0", "end-1c") and time.monotonic() < deadline:
+                            root.update()
+                            time.sleep(0.02)
+                        root.update()
+                    self.assertIn("[ROOT BEWIJS]", gui.log_box.get("1.0", "end-1c"))
+                    self.assertIn("Root BEWEZEN", gui._live_checks["toon_log"].cget("text"))
 
                     # toon_apply_root.sh gebruikt valide iptables-restore regels, pauzeert happ_scsync en installeert ToonStore op nxt
                     apply_sh = (Path(__file__).resolve().parents[1] / "toon_root" / "assets" / "toon_apply_root.sh").read_text(encoding="utf-8")
