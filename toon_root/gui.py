@@ -3133,24 +3133,26 @@ class ToonRootGUI:
         self._sync_runtime_payload_live(announce=True)
         self._append_log("Diagnose-payload ingesteld (ps/id naar /tmp/toon_root_check.txt)")
 
-    def _ensure_toon_ssh_config_safe(self, toon_ip: str, *, log_result: bool = True) -> bool:
-        ip = (toon_ip or "").strip()
-        if not is_valid_ipv4(ip):
-            return False
+    def _ensure_toon_ssh_config_safe(self, toon_ip: str = "", *, log_result: bool = True) -> bool:
         hostnames: list[str] = ["toon"]
         if self.toon_runtime and self.toon_runtime.commonname:
-            hostnames.append(self.toon_runtime.commonname)
+            cn = self.toon_runtime.commonname.strip()
+            if cn and cn.lower() not in [h.lower() for h in hostnames]:
+                hostnames.append(cn)
+        key = tuple(hostnames)
         try:
-            cfg_path = ensure_toon_ssh_config(ip, hostnames=tuple(hostnames))
-        except OSError as exc:
+            cfg_path = ensure_toon_ssh_config(hostnames=key)
+        except (OSError, ValueError) as exc:
             if log_result:
-                self._append_log(f"[WARN] Kon ~/.ssh/config niet bijwerken voor {ip}: {exc}")
+                self._append_log(f"[WARN] Kon ~/.ssh/config niet bijwerken: {exc}")
             return False
-        if ip not in self._ssh_config_saved_ips:
-            self._ssh_config_saved_ips.add(ip)
+        key_str = "|".join(key)
+        if key_str not in self._ssh_config_saved_ips:
+            self._ssh_config_saved_ips.add(key_str)
             if log_result:
                 self._append_log(
-                    f"SSH-profiel opgeslagen voor {ip} (+ {', '.join(hostnames)}) in {cfg_path} — kaal 'ssh root@{ip}' werkt voortaan ook zonder extra opties."
+                    f"SSH-profiel opgeslagen op hostname ({', '.join(key)}) in {cfg_path} — "
+                    f"kaal 'ssh root@{key[-1]}' werkt zodra je router lokale hostnamen oplost."
                 )
         return True
 
@@ -3360,11 +3362,11 @@ class ToonRootGUI:
         if not self._detected_toon_ip:
             return
         ip = self._detected_toon_ip
-        saved = self._ensure_toon_ssh_config_safe(ip)
-        cmd = f"ssh root@{ip}" if saved else f"ssh {TOON_SSH_LEGACY_OPTS} root@{ip}"
+        self._ensure_toon_ssh_config_safe(ip)
+        cmd = f"ssh {TOON_SSH_LEGACY_OPTS} root@{ip}"
         self.root.clipboard_clear()
         self.root.clipboard_append(cmd)
-        self.set_status(f"SSH-commando gekopieerd: {cmd} (wachtwoord: toon)")
+        self.set_status(f"SSH-commando gekopieerd (incl. legacy Dropbear opties): {cmd} (wachtwoord: toon)")
 
     def _open_ssh_terminal(self) -> None:
         if not self._detected_toon_ip:

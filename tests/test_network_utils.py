@@ -246,31 +246,32 @@ class NetworkUtilsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ssh_dir = Path(tmpdir) / ".ssh"
             ssh_dir.mkdir(parents=True, exist_ok=True)
-            existing = "Host nas\n    HostName 192.168.1.5\n"
+            existing = (
+                "Host nas\n    HostName 192.168.1.5\n\n"
+                "# BEGIN TOON-ROOT 192.168.8.171\nHost 192.168.8.171\n    User root\n# END TOON-ROOT 192.168.8.171\n"
+            )
             (ssh_dir / "config").write_text(existing, encoding="utf-8")
 
             cfg_path = ensure_toon_ssh_config(
-                "192.168.8.171",
-                ssh_dir=ssh_dir,
                 hostnames=("toon", "qb-659916001600-1832A06REV"),
+                ssh_dir=ssh_dir,
             )
             text1 = cfg_path.read_text(encoding="utf-8")
             self.assertIn("Host nas\n    HostName 192.168.1.5", text1)
-            self.assertIn("# BEGIN TOON-ROOT 192.168.8.171", text1)
+            self.assertNotIn("192.168.8.171", text1)
             self.assertIn("# BEGIN TOON-ROOT-HOSTS", text1)
             self.assertIn("Host toon toon.* qb-659916001600-1832A06REV qb-659916001600-1832A06REV.*", text1)
             self.assertIn("MACs +hmac-sha1,hmac-md5", text1)
             self.assertIn("Ciphers +aes128-cbc,3des-cbc", text1)
 
             # Idempotent bij herhaald opslaan (geen dubbel blok)
-            ensure_toon_ssh_config("192.168.8.171", ssh_dir=ssh_dir, hostnames=("toon",))
+            ensure_toon_ssh_config(hostnames=("toon",), ssh_dir=ssh_dir)
             text2 = cfg_path.read_text(encoding="utf-8")
-            self.assertEqual(text2.count("# BEGIN TOON-ROOT 192.168.8.171"), 1)
             self.assertEqual(text2.count("# BEGIN TOON-ROOT-HOSTS"), 1)
             self.assertIn("HostKeyAlgorithms=+ssh-rsa", TOON_SSH_LEGACY_OPTS)
 
             with self.assertRaises(ValueError):
-                ensure_toon_ssh_config("niet-een-ip", ssh_dir=ssh_dir)
+                ensure_toon_ssh_config(hostnames=("bad host!",), ssh_dir=ssh_dir)
 
     def test_run_toon_ssh_probe_parses_proof_and_handles_failures(self):
         invalid = run_toon_ssh_probe("slecht-ip")

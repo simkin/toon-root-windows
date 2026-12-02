@@ -444,38 +444,33 @@ def _sanitize_ssh_host_tokens(hostnames: tuple[str, ...] | list[str]) -> list[st
 
 
 def ensure_toon_ssh_config(
-    toon_ip: str,
-    ssh_dir: str | Path | None = None,
     hostnames: tuple[str, ...] | list[str] = ("toon",),
+    ssh_dir: str | Path | None = None,
 ) -> Path:
-    """Schrijf of ververs een Host-blok voor dit Toon-IP (en optionele hostnamen) in ~/.ssh/config."""
-    ip = (toon_ip or "").strip()
-    if not is_valid_ipv4(ip):
-        raise ValueError(f"Ongeldig Toon IPv4-adres: '{toon_ip}'")
+    """Schrijf of ververs alleen een hostname-blok (zonder IP) voor Toon in ~/.ssh/config."""
+    host_tokens = _sanitize_ssh_host_tokens(hostnames)
+    if not host_tokens:
+        raise ValueError("Geen geldige Toon-hostname opgegeven voor SSH-configuratie.")
 
     target_dir = Path(ssh_dir) if ssh_dir is not None else (Path(os.path.expanduser("~")) / ".ssh")
     target_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = target_dir / "config"
 
     existing = cfg_path.read_text(encoding="utf-8", errors="replace") if cfg_path.is_file() else ""
-    legacy_lines = [f"    {k} {v}" for k, v in TOON_SSH_LEGACY_OPTIONS]
-
-    updated = _upsert_ssh_config_block(
+    # Ruim eventuele oudere IP-gebonden blokken op zodat SSH-config uitsluitend op hostnamen werkt
+    cleaned = re.sub(
+        r"^# BEGIN TOON-ROOT \d+\.\d+\.\d+\.\d+\r?\n.*?^# END TOON-ROOT \d+\.\d+\.\d+\.\d+\r?\n*",
+        "",
         existing,
-        f"# BEGIN TOON-ROOT {ip}",
-        f"# END TOON-ROOT {ip}",
-        [f"Host {ip}", f"    HostName {ip}", "    User root", *legacy_lines],
+        flags=re.MULTILINE | re.DOTALL,
     )
-
-    host_tokens = _sanitize_ssh_host_tokens(hostnames)
-    if host_tokens:
-        # Zonder HostName zodat thuis-DNS naar het nieuwe thuis-Wi-Fi IP kan wijzen
-        updated = _upsert_ssh_config_block(
-            updated,
-            "# BEGIN TOON-ROOT-HOSTS",
-            "# END TOON-ROOT-HOSTS",
-            [f"Host {' '.join(host_tokens)}", "    User root", *legacy_lines],
-        )
+    legacy_lines = [f"    {k} {v}" for k, v in TOON_SSH_LEGACY_OPTIONS]
+    updated = _upsert_ssh_config_block(
+        cleaned,
+        "# BEGIN TOON-ROOT-HOSTS",
+        "# END TOON-ROOT-HOSTS",
+        [f"Host {' '.join(host_tokens)}", "    User root", *legacy_lines],
+    )
 
     tmp_path = cfg_path.with_name("config.tmp")
     tmp_path.write_text(updated, encoding="utf-8")
