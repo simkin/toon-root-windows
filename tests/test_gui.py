@@ -197,6 +197,7 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     gui._set_root_payload()
                     root_txt = gui.payload_editor.get("1.0", "end-1c")
                     self.assertIn(f"{PAYLOAD_BASE_URL_TOKEN}/assets/toon_apply_root.sh", root_txt)
+                    self.assertIn("/tmp/toon_root_done", root_txt)
                     self.assertIn("ROOT-PAYLOAD", gui.payload_mode_var.get())
                     self.assertEqual(str(gui.btn_root_payload.cget("style")), "Primary.TButton")
                     self.assertEqual(str(gui.btn_test_payload.cget("style")), "TButton")
@@ -313,6 +314,8 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     copied_ssh = root.clipboard_get()
                     self.assertIn("HostKeyAlgorithms=+ssh-rsa", copied_ssh)
                     self.assertIn("KexAlgorithms=+diffie-hellman-group14-sha1", copied_ssh)
+                    self.assertIn("MACs=+hmac-sha1,hmac-md5", copied_ssh)
+                    self.assertIn("Ciphers=+aes128-cbc,3des-cbc", copied_ssh)
 
                     # toon_apply_root.sh gebruikt valide iptables-restore regels, pauzeert happ_scsync en installeert ToonStore op nxt
                     apply_sh = (Path(__file__).resolve().parents[1] / "toon_root" / "assets" / "toon_apply_root.sh").read_text(encoding="utf-8")
@@ -320,6 +323,7 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertIn("--dport ${PORT} -j ACCEPT", apply_sh)
                     self.assertNotIn("-I INPUT -j ACCEPT", apply_sh)
                     self.assertIn("killall -STOP happ_scsync", apply_sh)
+                    self.assertIn("/tmp/toon_root_done", apply_sh)
                     self.assertIn("--force-depends", apply_sh)
                     self.assertIn("NO_START=0", apply_sh)
                     self.assertIn('"$ARCH" = "nxt"', apply_sh)

@@ -70,7 +70,9 @@ MAX_LOG_LINES = 2000
 TOON_SSH_LEGACY_OPTS = (
     "-o HostKeyAlgorithms=+ssh-rsa "
     "-o PubkeyAcceptedAlgorithms=+ssh-rsa "
-    "-o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1"
+    "-o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1 "
+    "-o MACs=+hmac-sha1,hmac-md5 "
+    "-o Ciphers=+aes128-cbc,3des-cbc"
 )
 
 DEFAULT_TEST_PAYLOAD = (
@@ -98,6 +100,7 @@ def build_root_payload(extra_ui: str = "none", auto_switch: bool = False) -> str
         cmd = f'{cmd} "{ui}" "{switch_flag}"'
     return (
         "#!/bin/sh\n"
+        "[ -f /tmp/toon_root_done ] || [ -d /tmp/toon_root_running.lock ] && exit 0\n"
         "iptables -I HCB-INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1\n"
         "mkdir -p /qmf/www/rsrc\n"
         "echo \"Downloading toon_apply_root.sh from "
@@ -362,6 +365,7 @@ class ToonRootGUI:
         self._detected_toon_ip: str = ""
         self._log_poll_stop: threading.Event | None = None
         self._log_poll_thread: threading.Thread | None = None
+        self._log_poll_ip: str = ""
         self._payload_watchdog_id: str | None = None
         self._stage_state: dict[str, bool] = {
             "dns": False,
@@ -4251,13 +4255,17 @@ class ToonRootGUI:
             self._log_poll_stop.set()
             self._log_poll_stop = None
         self._log_poll_thread = None
+        self._log_poll_ip = ""
 
     def _start_toon_log_polling(self, toon_ip: str) -> None:
         if not is_valid_ipv4(toon_ip) or self._is_closing:
             return
+        if self._log_poll_thread is not None and self._log_poll_thread.is_alive() and self._log_poll_ip == toon_ip:
+            return
         self._stop_toon_log_polling()
         stop_evt = threading.Event()
         self._log_poll_stop = stop_evt
+        self._log_poll_ip = toon_ip
 
         def _poll() -> None:
             seen_lines: list[str] = []

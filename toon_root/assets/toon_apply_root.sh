@@ -430,6 +430,16 @@ install_tsc_helper() {
 }
 
 # --- Main ---
+ROOT_LOCK="/tmp/toon_root_running.lock"
+ROOT_DONE="/tmp/toon_root_done"
+if [ -f "$ROOT_DONE" ]; then
+    exit 0
+fi
+if ! mkdir "$ROOT_LOCK" 2>/dev/null; then
+    exit 0
+fi
+trap 'rm -rf "$ROOT_LOCK"' EXIT
+
 mkdir -p "$BACKUP_DIR" /qmf/www/rsrc /mnt/data/tsc/appData
 printf 'Rooting your Toon (self-contained)\n' > "$LOG_FILE"
 notify_ui "Rooting your Toon - please wait"
@@ -446,6 +456,7 @@ install_tsc_helper
 
 log_msg "Your Toon is rooted, username: root ; password: toon"
 trigger_extra_ui_switch
+touch "$ROOT_DONE" 2>/dev/null || true
 log_msg "Finished fixing files!"
 log_msg "### Reached End Of Job ###"
 sync
