@@ -1,9 +1,13 @@
+from pathlib import Path
 import socket
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 from toon_root.network_utils import (
+    TOON_SSH_LEGACY_OPTS,
     check_windows_firewall_rules,
+    ensure_toon_ssh_config,
     find_free_port,
     get_default_gateway_ipv4,
     get_local_ipv4_addresses,
@@ -234,6 +238,29 @@ class NetworkUtilsTests(unittest.TestCase):
         self.assertIn("uitgeschakeld", issues4[0])
         self.assertIn("inkomend", issues4[1])
         self.assertIn("blokkeert", issues4[2])
+
+    def test_ensure_toon_ssh_config_writes_and_updates_host_block_safely(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ssh_dir = Path(tmpdir) / ".ssh"
+            ssh_dir.mkdir(parents=True, exist_ok=True)
+            existing = "Host nas\n    HostName 192.168.1.5\n"
+            (ssh_dir / "config").write_text(existing, encoding="utf-8")
+
+            cfg_path = ensure_toon_ssh_config("192.168.8.171", ssh_dir=ssh_dir)
+            text1 = cfg_path.read_text(encoding="utf-8")
+            self.assertIn("Host nas\n    HostName 192.168.1.5", text1)
+            self.assertIn("# BEGIN TOON-ROOT 192.168.8.171", text1)
+            self.assertIn("MACs +hmac-sha1,hmac-md5", text1)
+            self.assertIn("Ciphers +aes128-cbc,3des-cbc", text1)
+
+            # Idempotent bij herhaald opslaan (geen dubbel blok)
+            ensure_toon_ssh_config("192.168.8.171", ssh_dir=ssh_dir)
+            text2 = cfg_path.read_text(encoding="utf-8")
+            self.assertEqual(text2.count("# BEGIN TOON-ROOT 192.168.8.171"), 1)
+            self.assertIn("HostKeyAlgorithms=+ssh-rsa", TOON_SSH_LEGACY_OPTS)
+
+            with self.assertRaises(ValueError):
+                ensure_toon_ssh_config("niet-een-ip", ssh_dir=ssh_dir)
 
 
 if __name__ == "__main__":

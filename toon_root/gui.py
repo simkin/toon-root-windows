@@ -35,7 +35,9 @@ from toon_root.http_servers import (
     get_extra_app_info,
 )
 from toon_root.network_utils import (
+    TOON_SSH_LEGACY_OPTS,
     check_windows_firewall_rules,
+    ensure_toon_ssh_config,
     find_free_port,
     get_default_gateway_ipv4,
     get_local_ipv4_addresses,
@@ -67,13 +69,7 @@ from toon_root.unifi_client import (
 )
 
 MAX_LOG_LINES = 2000
-TOON_SSH_LEGACY_OPTS = (
-    "-o HostKeyAlgorithms=+ssh-rsa "
-    "-o PubkeyAcceptedAlgorithms=+ssh-rsa "
-    "-o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1 "
-    "-o MACs=+hmac-sha1,hmac-md5 "
-    "-o Ciphers=+aes128-cbc,3des-cbc"
-)
+UPDATE_ROOTED_URL = "https://raw.githubusercontent.com/ToonSoftwareCollective/update-rooted/main/update-rooted.sh"
 
 DEFAULT_TEST_PAYLOAD = (
     "#!/bin/sh\n"
@@ -147,6 +143,7 @@ SSH_CHECK_PAYLOAD = (
 
 CREDITS_REPOS = [
     ("ToonSoftwareCollective — Root-A-Toon & Toon-ecosystem (inspiratie & IPK/QML-pakketten)", "https://github.com/ToonSoftwareCollective/Root-A-Toon"),
+    ("ToonSoftwareCollective/update-rooted (firmware-upgrade na rooten via SSH)", "https://github.com/ToonSoftwareCollective/update-rooted"),
     ("timkoers/Root-A-Toon (payload-flow & dropbear IPK-pakketten)", "https://github.com/timkoers/Root-A-Toon"),
     ("ToonSoftwareCollective/Root-A-Toon-USB-Stick (activatie- & logflow)", "https://github.com/ToonSoftwareCollective/Root-A-Toon-USB-Stick"),
     ("ToonSoftwareCollective/freetoon & ToonzDev/freetoon-lvgl (FreeToon — IerlandFan)", "https://github.com/ToonSoftwareCollective/freetoon"),
@@ -366,6 +363,7 @@ class ToonRootGUI:
         self._log_poll_stop: threading.Event | None = None
         self._log_poll_thread: threading.Thread | None = None
         self._log_poll_ip: str = ""
+        self._ssh_config_saved_ips: set[str] = set()
         self._payload_watchdog_id: str | None = None
         self._stage_state: dict[str, bool] = {
             "dns": False,
@@ -1372,6 +1370,12 @@ class ToonRootGUI:
             state="disabled",
         )
         self.btn_open_ssh.pack(side="right", padx=(6, 0))
+        self.btn_fw_update = ttk.Button(
+            self.ssh_row,
+            text="Update Toon Firmware (SSH)",
+            command=self._show_firmware_update_dialog,
+        )
+        self.btn_fw_update.pack(side="right", padx=(6, 0))
         ttk.Button(
             self.ssh_row,
             text="Activatie & Recovery Hulp",
@@ -3121,24 +3125,45 @@ class ToonRootGUI:
         self._sync_runtime_payload_live(announce=True)
         self._append_log("Diagnose-payload ingesteld (ps/id naar /tmp/toon_root_check.txt)")
 
+    def _ensure_toon_ssh_config_safe(self, toon_ip: str, *, log_result: bool = True) -> bool:
+        ip = (toon_ip or "").strip()
+        if not is_valid_ipv4(ip):
+            return False
+        try:
+            cfg_path = ensure_toon_ssh_config(ip)
+        except OSError as exc:
+            if log_result:
+                self._append_log(f"[WARN] Kon ~/.ssh/config niet bijwerken voor {ip}: {exc}")
+            return False
+        if ip not in self._ssh_config_saved_ips:
+            self._ssh_config_saved_ips.add(ip)
+            if log_result:
+                self._append_log(
+                    f"SSH-profiel opgeslagen voor {ip} in {cfg_path} — kaal 'ssh root@{ip}' werkt voortaan ook zonder extra opties."
+                )
+        return True
+
     def _copy_ssh_command(self) -> None:
         if not self._detected_toon_ip:
             return
-        cmd = f"ssh {TOON_SSH_LEGACY_OPTS} root@{self._detected_toon_ip}"
+        ip = self._detected_toon_ip
+        saved = self._ensure_toon_ssh_config_safe(ip)
+        cmd = f"ssh root@{ip}" if saved else f"ssh {TOON_SSH_LEGACY_OPTS} root@{ip}"
         self.root.clipboard_clear()
         self.root.clipboard_append(cmd)
-        self.set_status(f"SSH-commando gekopieerd (incl. legacy Dropbear opties): {cmd} (wachtwoord: toon)")
+        self.set_status(f"SSH-commando gekopieerd: {cmd} (wachtwoord: toon)")
 
     def _open_ssh_terminal(self) -> None:
         if not self._detected_toon_ip:
             return
+        ip = self._detected_toon_ip
+        self._ensure_toon_ssh_config_safe(ip)
         if os.name != "nt":
             messagebox.showinfo(
                 "SSH",
-                f"Verbind handmatig via:\nssh {TOON_SSH_LEGACY_OPTS} root@{self._detected_toon_ip}\n(wachtwoord: toon)",
+                f"Verbind handmatig via:\nssh {TOON_SSH_LEGACY_OPTS} root@{ip}\n(wachtwoord: toon)",
             )
             return
-        ip = self._detected_toon_ip
         try:
             subprocess.Popen(
                 [
@@ -3151,6 +3176,117 @@ class ToonRootGUI:
             )
         except OSError as exc:
             messagebox.showerror("SSH fout", f"Kon PowerShell SSH-venster niet openen: {exc}")
+
+    def _show_firmware_update_dialog(self) -> None:
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Toon Firmware Updaten (via SSH)")
+        dlg.geometry("660x430")
+        dlg.transient(self.root)
+
+        wrap = ttk.Frame(dlg, padding=14)
+        wrap.pack(fill="both", expand=True)
+
+        ttk.Label(
+            wrap,
+            text="Optioneel na rooten (bijv. 4.9.124 recovery -> 5.x voor ToonStore & TSC-menu)",
+            font=("Segoe UI", 10, "bold"),
+            wraplength=620,
+        ).pack(anchor="w", pady=(0, 8))
+
+        info_txt = (
+            "Dit gebruikt het officiële community-script update-rooted.sh via SSH:\n"
+            "• Zorg dat Toon eerst geroot is (wachtwoord: toon).\n"
+            "• Zorg dat Toon werkend internet heeft (klik eventueel eerst op 'Stop Alles' / 'Opruimen' zodat Toon weer op normale DNS/WAN zit).\n"
+            "• Haal tijdens de update de stroom NIET van de Toon."
+        )
+        ttk.Label(wrap, text=info_txt, justify="left", wraplength=620, foreground="#1e293b").pack(
+            anchor="w", pady=(0, 10)
+        )
+
+        ip_row = ttk.Frame(wrap)
+        ip_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(ip_row, text="Toon IP-adres:").pack(side="left")
+        fw_ip_var = tk.StringVar(value=self._detected_toon_ip)
+        ttk.Entry(ip_row, textvariable=fw_ip_var, width=22).pack(side="left", padx=(8, 0))
+
+        mode_var = tk.StringVar(value="upgrade")
+        ttk.Radiobutton(
+            wrap,
+            text="Interactieve firmware-upgrade naar nieuwere/5.x versie (aanbevolen: sh /root/update-rooted.sh)",
+            value="upgrade",
+            variable=mode_var,
+        ).pack(anchor="w", pady=2)
+        ttk.Radiobutton(
+            wrap,
+            text="Alleen lokale root/TSC-bestanden herstellen zonder firmware-upgrade (sh /root/update-rooted.sh -f)",
+            value="fix",
+            variable=mode_var,
+        ).pack(anchor="w", pady=(2, 10))
+
+        def _build_remote_cmd() -> str:
+            flag = " -f" if mode_var.get() == "fix" else ""
+            return (
+                f"curl -fNks {UPDATE_ROOTED_URL} -o /root/update-rooted.sh "
+                f"&& chmod +x /root/update-rooted.sh && sh /root/update-rooted.sh{flag}"
+            )
+
+        def _launch_fw_ssh() -> None:
+            ip = fw_ip_var.get().strip()
+            if not is_valid_ipv4(ip):
+                messagebox.showerror("Ongeldig Toon-IP", "Vul eerst een geldig IPv4-adres van de Toon in.", parent=dlg)
+                return
+            if (self.dns_server and self.dns_server.is_running) or (
+                self.toon_runtime and self.toon_runtime.is_running
+            ):
+                if not messagebox.askyesno(
+                    "Lokale DNS/servers draaien nog",
+                    "De lokale root-servers draaien nog (feed.hae.int wijst nog naar deze laptop).\n\n"
+                    "Voor update-rooted.sh heeft de Toon normaal internet en normale DNS nodig.\n"
+                    "Toch doorgaan (bijv. als Toon al op je gewone thuis-Wi-Fi zit)?",
+                    parent=dlg,
+                ):
+                    return
+            self._ensure_toon_ssh_config_safe(ip)
+            remote_cmd = _build_remote_cmd()
+            if os.name != "nt":
+                messagebox.showinfo(
+                    "SSH Firmware Update",
+                    f"Voer uit in terminal (wachtwoord: toon):\nssh {TOON_SSH_LEGACY_OPTS} -t root@{ip} \"{remote_cmd}\"",
+                    parent=dlg,
+                )
+                return
+            try:
+                subprocess.Popen(
+                    [
+                        "powershell",
+                        "-NoExit",
+                        "-Command",
+                        f"Write-Host 'Toon firmware-update via SSH op {ip} (wachtwoord: toon)' -ForegroundColor Cyan; "
+                        f"ssh -t -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL {TOON_SSH_LEGACY_OPTS} root@{ip} \"{remote_cmd}\"",
+                    ]
+                )
+                self._append_log(f"Firmware-update SSH gestart voor {ip} (mode={mode_var.get()}).")
+                dlg.destroy()
+            except OSError as exc:
+                messagebox.showerror("SSH fout", f"Kon PowerShell niet openen: {exc}", parent=dlg)
+
+        def _copy_fw_cmd() -> None:
+            ip = fw_ip_var.get().strip() or "<toon-ip>"
+            if is_valid_ipv4(ip):
+                self._ensure_toon_ssh_config_safe(ip)
+            remote_cmd = _build_remote_cmd()
+            full_cmd = f'ssh {TOON_SSH_LEGACY_OPTS} -t root@{ip} "{remote_cmd}"'
+            self.root.clipboard_clear()
+            self.root.clipboard_append(full_cmd)
+            self.set_status(f"Firmware-update SSH-commando gekopieerd voor {ip} (wachtwoord: toon).")
+
+        btn_row = ttk.Frame(wrap)
+        btn_row.pack(fill="x", side="bottom", pady=(10, 0))
+        ttk.Button(btn_row, text="Kopieer Commando", command=_copy_fw_cmd).pack(side="left")
+        ttk.Button(btn_row, text="Sluiten", command=dlg.destroy).pack(side="right")
+        ttk.Button(btn_row, text="Start Update in PowerShell SSH", command=_launch_fw_ssh, style="Primary.TButton").pack(
+            side="right", padx=(0, 8)
+        )
 
     def _show_activation_recovery_help(self) -> None:
         detected_arch = (self.toon_runtime.detected_arch if self.toon_runtime else "").strip().lower()
@@ -4296,6 +4432,7 @@ class ToonRootGUI:
                                 self._stage_state["payload_done"] = True
                                 self._set_step_state("payload", "done")
                                 if is_rooted:
+                                    self._ensure_toon_ssh_config_safe(toon_ip)
                                     self._set_live_check(
                                         "toon_log",
                                         True,

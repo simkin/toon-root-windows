@@ -98,7 +98,7 @@ class GuiAndSelfTestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch("toon_root.gui.os.path.expanduser", return_value=tmpdir), patch(
                 "toon_root.profile_store.os.path.expanduser", return_value=tmpdir
-            ):
+            ), patch("toon_root.network_utils.os.path.expanduser", return_value=tmpdir):
                 root = tk.Tk()
                 root.withdraw()
                 gui = ToonRootGUI(root)
@@ -312,10 +312,17 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertIn("ssh root@192.168.99.55", gui.toon_ssh_var.get())
                     gui._copy_ssh_command()
                     copied_ssh = root.clipboard_get()
-                    self.assertIn("HostKeyAlgorithms=+ssh-rsa", copied_ssh)
-                    self.assertIn("KexAlgorithms=+diffie-hellman-group14-sha1", copied_ssh)
-                    self.assertIn("MACs=+hmac-sha1,hmac-md5", copied_ssh)
-                    self.assertIn("Ciphers=+aes128-cbc,3des-cbc", copied_ssh)
+                    self.assertEqual(copied_ssh, "ssh root@192.168.99.55")
+                    ssh_cfg = (Path(tmpdir) / ".ssh" / "config").read_text(encoding="utf-8")
+                    self.assertIn("Host 192.168.99.55", ssh_cfg)
+                    self.assertIn("HostKeyAlgorithms +ssh-rsa", ssh_cfg)
+                    self.assertIn("MACs +hmac-sha1,hmac-md5", ssh_cfg)
+                    self.assertIn("Ciphers +aes128-cbc,3des-cbc", ssh_cfg)
+
+                    # Firmware-update dialoog opent veilig en toont optionele SSH-knop
+                    self.assertEqual(str(gui.btn_fw_update.cget("state")), "normal")
+                    gui._show_firmware_update_dialog()
+                    root.update()
 
                     # toon_apply_root.sh gebruikt valide iptables-restore regels, pauzeert happ_scsync en installeert ToonStore op nxt
                     apply_sh = (Path(__file__).resolve().parents[1] / "toon_root" / "assets" / "toon_apply_root.sh").read_text(encoding="utf-8")

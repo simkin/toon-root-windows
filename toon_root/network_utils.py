@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ipaddress
 import os
+from pathlib import Path
 import re
 import socket
 import struct
@@ -396,3 +397,52 @@ def is_windows_admin() -> bool:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
+
+
+TOON_SSH_LEGACY_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("HostKeyAlgorithms", "+ssh-rsa"),
+    ("PubkeyAcceptedAlgorithms", "+ssh-rsa"),
+    ("KexAlgorithms", "+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1"),
+    ("MACs", "+hmac-sha1,hmac-md5"),
+    ("Ciphers", "+aes128-cbc,3des-cbc"),
+)
+TOON_SSH_LEGACY_OPTS = " ".join(f"-o {k}={v}" for k, v in TOON_SSH_LEGACY_OPTIONS)
+
+
+def ensure_toon_ssh_config(toon_ip: str, ssh_dir: str | Path | None = None) -> Path:
+    """Schrijf of ververs een Host-blok voor alleen dit Toon-IP in ~/.ssh/config."""
+    ip = (toon_ip or "").strip()
+    if not is_valid_ipv4(ip):
+        raise ValueError(f"Ongeldig Toon IPv4-adres: '{toon_ip}'")
+
+    target_dir = Path(ssh_dir) if ssh_dir is not None else (Path(os.path.expanduser("~")) / ".ssh")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = target_dir / "config"
+
+    begin_marker = f"# BEGIN TOON-ROOT {ip}"
+    end_marker = f"# END TOON-ROOT {ip}"
+    block_lines = [
+        begin_marker,
+        f"Host {ip}",
+        f"    HostName {ip}",
+        "    User root",
+        *(f"    {k} {v}" for k, v in TOON_SSH_LEGACY_OPTIONS),
+        end_marker,
+    ]
+    block_text = "\n".join(block_lines)
+
+    existing = cfg_path.read_text(encoding="utf-8", errors="replace") if cfg_path.is_file() else ""
+    pattern = re.compile(
+        rf"^{re.escape(begin_marker)}\r?\n.*?^{re.escape(end_marker)}\r?\n?",
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    if pattern.search(existing):
+        updated = pattern.sub(block_text + "\n", existing, count=1)
+    else:
+        trimmed = existing.rstrip("\r\n")
+        updated = f"{trimmed}\n\n{block_text}\n" if trimmed else f"{block_text}\n"
+
+    tmp_path = cfg_path.with_name("config.tmp")
+    tmp_path.write_text(updated, encoding="utf-8")
+    tmp_path.replace(cfg_path)
+    return cfg_path
