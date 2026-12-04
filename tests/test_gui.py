@@ -544,15 +544,17 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertEqual(gui._detected_toon_ip, "192.168.99.77")
                     self.assertIn("[~]", gui._live_checks["dns"].cget("text"))
                     self.assertIn("vpn.eneco.toon.eu.lan", gui._live_checks["dns"].cget("text"))
+                    self.assertIn("Service Center niet bereikbaar", gui.live_alert_var.get())
                     gui._schedule_stage_watchdog("dns", delay_ms=10)
                     time.sleep(0.03)
                     root.update()
-                    self.assertIn("NXDOMAIN", gui.live_alert_var.get())
+                    self.assertIn("Eneco-server niet bestaat", gui.live_alert_var.get())
                     self.assertIn("Activeren", gui.live_alert_var.get())
 
                     gui._on_dns_toon_ip("192.168.99.77")
                     root.update()
                     self.assertTrue(gui._live_checks["dns"].cget("text").startswith("[OK]"))
+                    self.assertEqual(gui.live_alert_var.get(), "")
 
                     gui.toon_runtime = None
                 finally:

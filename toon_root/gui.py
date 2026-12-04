@@ -1263,6 +1263,23 @@ class ToonRootGUI:
         )
         self.btn_stop.pack(side="right")
 
+        self.start_order_hint = tk.Label(
+            ctrl_box,
+            text=(
+                "Volgorde: 1) Klik eerst op 'Start DNS + 31080/Payload' -> 2) Verbind NU pas Toon met het test-Wi-Fi "
+                "(zat Toon er al op? Laat deze app AAN staan en haal Toon 10s van de stroom)."
+            ),
+            anchor="w",
+            justify="left",
+            wraplength=900,
+            bg="#eff6ff",
+            fg="#1e3a8a",
+            font=("Segoe UI", 8),
+            padx=6,
+            pady=3,
+        )
+        self.start_order_hint.pack(fill="x", pady=(4, 0))
+
         self.exec_summary_var = tk.StringVar(value="")
         self.exec_summary_label = tk.Label(
             ctrl_box,
@@ -2382,16 +2399,17 @@ class ToonRootGUI:
                 if self._toon_other_dns_hit is not None:
                     seen_ip, seen_dom = self._toon_other_dns_hit
                     self._show_live_alert(
-                        f"Toon ({seen_ip}) bereikt jouw DNS wél (o.a. {seen_dom}), maar vroeg nog GEEN feed.hae.int op — "
+                        f"Toon ({seen_ip}) gebruikt jouw DNS wél (o.a. {seen_dom}), maar vroeg het Service Center (feed.hae.int) nog niet op — "
                         "daarom meldt Toon 'Service Center niet bereikbaar'.\n"
-                        "1) Cache na opstarten/reset: laat deze app AAN staan en herstart Toon (10s van de stroom) — zat Toon al op Wi-Fi vóór 'Start Services', dan staat feed.hae.int vaak negatief (NXDOMAIN) gecacht.\n"
-                        "2) Na recovery reset (activated=0): rond eerst Activeren af (10 willekeurige cijfers → lege instellingen accepteren → 10s stroom eraf → 'Klaar') vóór Instellingen → Software.\n"
-                        "3) Travelrouter / GL.iNet Opal: haal de WAN-kabel tijdelijk los (OpenVPN naar vpn.eneco.toon.eu blijft anders proberen) en zet DNS Rebinding Protection UIT.",
+                        "1) Toon zat al op test-Wi-Fi vóór Starten (meest voorkomend): je testrouter of Toon heeft onthouden dat de Eneco-server niet bestaat. "
+                        "Laat deze app AAN staan, herstart zonodig even je testrouter en haal daarna de Toon 10 seconden van de stroom.\n"
+                        "2) Begonnen met factory/recovery reset? Rond eerst Activeren op Toon af (10 willekeurige cijfers → lege instellingen accepteren → 10s stroom eraf → 'Klaar') voordat je naar Instellingen → Software gaat.\n"
+                        "3) Travelrouter (GL.iNet e.d.): trek tijdelijk de internet-/WAN-kabel uit de travelrouter en zet DNS Rebinding Protection UIT.",
                         level="warn",
                         actions=("recovery", "router"),
                     )
                     self.set_status(
-                        f"Toon ({seen_ip}) gebruikt DNS wel, maar mist feed.hae.int — herstart Toon of rond Activeren af."
+                        f"Toon ({seen_ip}) gebruikt DNS wel, maar mist feed.hae.int — laat app aan en herstart Toon."
                     )
                     return
                 self._show_live_alert(
@@ -4957,7 +4975,14 @@ class ToonRootGUI:
             if first_seen:
                 self._append_log(
                     f"Let op: Toon ({client_ip}) vraagt wel '{domain}' via jouw DNS, maar nog geen 'feed.hae.int' ontvangen "
-                    "(mogelijk gecachte NXDOMAIN, Activeren nog open na recovery reset, of OpenVPN op WAN actief)."
+                    "(mogelijk oude DNS-cache op router/Toon omdat Toon al op Wi-Fi zat, of Activeren na reset nog open)."
+                )
+                self._show_live_alert(
+                    f"Toon ({client_ip}) gebruikt jouw DNS ({domain}), maar vroeg het Service Center (feed.hae.int) nog niet op.\n"
+                    "Zie je op Toon 'Service Center niet bereikbaar'? Laat deze app AAN staan, herstart zonodig je testrouter "
+                    "en haal Toon 10 seconden van de stroom (of rond eerst Activeren af na een reset).",
+                    level="info",
+                    actions=("recovery", "router"),
                 )
                 self._schedule_stage_watchdog("dns", delay_ms=20000)
 
