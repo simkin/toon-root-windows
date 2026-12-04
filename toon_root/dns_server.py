@@ -24,6 +24,7 @@ BLOCKED_DOMAINS = frozenset({"iot.eu-west-1.amazonaws.com", "iot.amazonaws.com"}
 INTERCEPT_DOMAIN = "feed.hae.int"
 SHORT_PAYLOAD_DOMAIN = "r.t"
 INTERCEPT_DOMAINS = frozenset({INTERCEPT_DOMAIN, SHORT_PAYLOAD_DOMAIN})
+TOON_TELEMETRY_DOMAINS = frozenset({"toon.eu", "quby.nl", "hae.int"})
 
 
 def is_intercept_domain(qname: str) -> bool:
@@ -36,6 +37,18 @@ def is_blocked_domain(qname: str) -> bool:
     """Controleer of een domeinnaam exact of als subdomein onder BLOCKED_DOMAINS valt."""
     host = (qname or "").rstrip(".").lower()
     return any(host == dom or host.endswith(f".{dom}") for dom in BLOCKED_DOMAINS)
+
+
+def is_toon_telemetry_domain(qname: str) -> bool:
+    """Controleer of een domeinnaam bij Toon/Quby hoort (bijv. vpn.eneco.toon.eu of ping.quby.nl)."""
+    host = (qname or "").rstrip(".").lower()
+    if not host:
+        return False
+    for suffix in (".lan", ".local", ".home"):
+        if host.endswith(suffix):
+            host = host[: -len(suffix)]
+            break
+    return any(host == dom or host.endswith(f".{dom}") for dom in TOON_TELEMETRY_DOMAINS)
 
 
 def is_self_loop_upstream(listen_ip: str, upstream_dns: str, target_ip: str = "") -> bool:
@@ -172,6 +185,7 @@ class LocalDNSServer:
         upstream_timeout: float = 2.0,
         on_feed_hit_fn: Callable[[str], None] | None = None,
         on_aws_iot_fn: Callable[[str, str], None] | None = None,
+        on_toon_other_dns_fn: Callable[[str, str], None] | None = None,
     ):
         self.listen_ip = listen_ip
         self.listen_port = int(listen_port)
@@ -182,6 +196,7 @@ class LocalDNSServer:
         self.on_toon_ip = on_toon_ip_fn
         self.on_feed_hit = on_feed_hit_fn
         self.on_aws_iot = on_aws_iot_fn
+        self.on_toon_other_dns = on_toon_other_dns_fn
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -343,6 +358,15 @@ class LocalDNSServer:
                     if now - last_ts >= 30.0:
                         self._logged_fwd[fwd_key] = now
                         should_log_fwd = True
+                if (
+                    should_log_fwd
+                    and self.on_toon_other_dns is not None
+                    and is_toon_telemetry_domain(qname)
+                ):
+                    try:
+                        self.on_toon_other_dns(client_ip, qname)
+                    except Exception:
+                        pass
 
             if forwarded is not None:
                 self._inc_stat("forwarded")

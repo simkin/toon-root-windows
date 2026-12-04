@@ -41,6 +41,7 @@ class DnsServerTests(unittest.TestCase):
         logs: list[str] = []
         toon_ips: list[str] = []
         aws_hits: list[tuple[str, str]] = []
+        other_toon_hits: list[tuple[str, str]] = []
 
         srv = LocalDNSServer(
             listen_ip="127.0.0.1",
@@ -51,6 +52,7 @@ class DnsServerTests(unittest.TestCase):
             listen_port=0,
             upstream_timeout=0.2,
             on_aws_iot_fn=lambda ip, dom: aws_hits.append((ip, dom)),
+            on_toon_other_dns_fn=lambda ip, dom: other_toon_hits.append((ip, dom)),
         )
 
         # 1. Intercept feed.hae.int A -> target_ip
@@ -105,11 +107,21 @@ class DnsServerTests(unittest.TestCase):
         resp_fwd = srv._process_packet(_make_dns_query("example.com", QTYPE_A, 0x5555), "192.168.99.77")
         assert resp_fwd is not None
         self.assertTrue(resp_fwd.endswith(socket.inet_aton("93.184.216.34")))
+        self.assertEqual(other_toon_hits, [])
+
+        # 6. Niet-onderschepte Toon/Quby-domeinen triggeren on_toon_other_dns_fn
+        for idx, toon_dom in enumerate(("vpn.eneco.toon.eu.lan", "ping.quby.nl"), start=0x5556):
+            resp_t = srv._process_packet(_make_dns_query(toon_dom, QTYPE_A, idx), "192.168.99.77")
+            assert resp_t is not None
+        self.assertEqual(
+            other_toon_hits,
+            [("192.168.99.77", "vpn.eneco.toon.eu.lan"), ("192.168.99.77", "ping.quby.nl")],
+        )
 
         stats = srv.get_stats()
         self.assertEqual(stats["feed"], 5)
         self.assertEqual(stats["blocked"], 2)
-        self.assertEqual(stats["forwarded"], 1)
+        self.assertEqual(stats["forwarded"], 3)
         self.assertEqual(stats["errors"], 1)
         self.assertEqual(len(aws_hits), 2)
         self.assertTrue(any("doorgestuurd naar 1.1.1.1" in ln for ln in logs))

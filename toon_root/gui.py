@@ -362,6 +362,7 @@ class ToonRootGUI:
         self._existing_wifi_map: dict[str, dict] = {}
         self._detected_gateway: str | None = get_default_gateway_ipv4()
         self._detected_toon_ip: str = ""
+        self._toon_other_dns_hit: tuple[str, str] | None = None
         self._log_poll_stop: threading.Event | None = None
         self._log_poll_thread: threading.Thread | None = None
         self._log_poll_ip: str = ""
@@ -2378,6 +2379,21 @@ class ToonRootGUI:
             payload_url = f"http://{laptop_ip}/payload.sh" if int(pl_port) == 80 else f"http://{laptop_ip}:{pl_port}/payload.sh"
 
             if stage == "dns" and not self._stage_state["dns"]:
+                if self._toon_other_dns_hit is not None:
+                    seen_ip, seen_dom = self._toon_other_dns_hit
+                    self._show_live_alert(
+                        f"Toon ({seen_ip}) bereikt jouw DNS wél (o.a. {seen_dom}), maar vroeg nog GEEN feed.hae.int op — "
+                        "daarom meldt Toon 'Service Center niet bereikbaar'.\n"
+                        "1) Cache na opstarten/reset: laat deze app AAN staan en herstart Toon (10s van de stroom) — zat Toon al op Wi-Fi vóór 'Start Services', dan staat feed.hae.int vaak negatief (NXDOMAIN) gecacht.\n"
+                        "2) Na recovery reset (activated=0): rond eerst Activeren af (10 willekeurige cijfers → lege instellingen accepteren → 10s stroom eraf → 'Klaar') vóór Instellingen → Software.\n"
+                        "3) Travelrouter / GL.iNet Opal: haal de WAN-kabel tijdelijk los (OpenVPN naar vpn.eneco.toon.eu blijft anders proberen) en zet DNS Rebinding Protection UIT.",
+                        level="warn",
+                        actions=("recovery", "router"),
+                    )
+                    self.set_status(
+                        f"Toon ({seen_ip}) gebruikt DNS wel, maar mist feed.hae.int — herstart Toon of rond Activeren af."
+                    )
+                    return
                 self._show_live_alert(
                     f"Nog geen DNS-verzoek van de Toon ontvangen (na 35s).\n"
                     f"1) Verbind de Toon met het test-Wi-Fi (2.4 GHz voor Toon 1; na herstart kan verbinden 30-60s duren).\n"
@@ -2480,6 +2496,7 @@ class ToonRootGUI:
         for k in self._stage_state:
             self._stage_state[k] = False
         self._detected_toon_ip = ""
+        self._toon_other_dns_hit = None
         self._set_live_check("dns", False, "1. DNS-verzoek feed.hae.int ontvangen (wacht op Toon...)")
         self._set_live_check("service_center", False, "2. Service Center contact (:31080 token / Boxtalk)")
         self._set_live_check("upgrade", False, "3. GetUpgrade injectie verstuurd naar Toon")
@@ -4855,21 +4872,32 @@ class ToonRootGUI:
         self._log_poll_thread = thr
         thr.start()
 
+    def _is_selftest_dns_client(self, client_ip: str) -> bool:
+        return bool(
+            self._selftest_busy
+            and (
+                client_ip == "127.0.0.1"
+                or (self.dns_server is not None and client_ip == self.dns_server.target_ip)
+            )
+        )
+
+    def _register_detected_toon_ip(self, client_ip: str, *, overwrite: bool = False) -> None:
+        if (overwrite or not self._detected_toon_ip) and is_valid_ipv4(client_ip):
+            self._detected_toon_ip = client_ip
+            self.toon_ssh_var.set(f"Toon IP: {client_ip}  |  SSH na root: ssh root@{client_ip} (wachtwoord: toon)")
+            self.btn_copy_ssh.configure(state="normal")
+            self.btn_open_ssh.configure(state="normal")
+
     def _on_dns_toon_ip(self, client_ip: str) -> None:
-        if self._selftest_busy and (
-            client_ip == "127.0.0.1"
-            or (self.dns_server is not None and client_ip == self.dns_server.target_ip)
-        ):
+        if self._is_selftest_dns_client(client_ip):
             return
         self._append_log(f"Gedetecteerd Toon/client IP via DNS: {client_ip}")
 
         def _update() -> None:
+            had_other_only = (not self._stage_state["dns"]) and (self._toon_other_dns_hit is not None)
             self._stage_state["dns"] = True
-            if not self._detected_toon_ip and is_valid_ipv4(client_ip):
-                self._detected_toon_ip = client_ip
-                self.toon_ssh_var.set(f"Toon IP: {client_ip}  |  SSH na root: ssh root@{client_ip} (wachtwoord: toon)")
-                self.btn_copy_ssh.configure(state="normal")
-                self.btn_open_ssh.configure(state="normal")
+            self._toon_other_dns_hit = None
+            self._register_detected_toon_ip(client_ip, overwrite=had_other_only)
             self._set_live_check(
                 "dns",
                 True,
@@ -4883,21 +4911,14 @@ class ToonRootGUI:
         self._safe_ui(_update)
 
     def _on_dns_aws_iot(self, client_ip: str, domain: str) -> None:
-        if self._selftest_busy and (
-            client_ip == "127.0.0.1"
-            or (self.dns_server is not None and client_ip == self.dns_server.target_ip)
-        ):
+        if self._is_selftest_dns_client(client_ip):
             return
 
         def _update() -> None:
             if self._stage_state["dns"] or self._stage_state["sc"]:
                 return
             self._stage_state["dns"] = True
-            if not self._detected_toon_ip and is_valid_ipv4(client_ip):
-                self._detected_toon_ip = client_ip
-                self.toon_ssh_var.set(f"Toon IP: {client_ip}  |  SSH na root: ssh root@{client_ip} (wachtwoord: toon)")
-                self.btn_copy_ssh.configure(state="normal")
-                self.btn_open_ssh.configure(state="normal")
+            self._register_detected_toon_ip(client_ip)
             self._set_live_check(
                 "dns",
                 True,
@@ -4912,6 +4933,33 @@ class ToonRootGUI:
                 actions=("recovery",),
             )
             self._schedule_stage_watchdog("sc", delay_ms=25000)
+
+        self._safe_ui(_update)
+
+    def _on_dns_toon_other(self, client_ip: str, domain: str) -> None:
+        """Detecteer Toon die wel DNS gebruikt (bijv. vpn.eneco.toon.eu), maar nog geen feed.hae.int opvraagt."""
+        if self._is_selftest_dns_client(client_ip):
+            return
+
+        def _update() -> None:
+            if self._stage_state["dns"] or self._stage_state["sc"]:
+                return
+            first_seen = self._toon_other_dns_hit is None
+            if is_valid_ipv4(client_ip):
+                self._register_detected_toon_ip(client_ip)
+                self._toon_other_dns_hit = (client_ip, domain)
+            self._live_checks["dns"].configure(
+                text=f"[~] 1. Toon ({client_ip}) gebruikt jouw DNS ({domain}), wacht nog op feed.hae.int...",
+                fg="#b45309",
+                font=("Segoe UI", 10, "bold"),
+            )
+            self._set_step_state("toon_contact", "active")
+            if first_seen:
+                self._append_log(
+                    f"Let op: Toon ({client_ip}) vraagt wel '{domain}' via jouw DNS, maar nog geen 'feed.hae.int' ontvangen "
+                    "(mogelijk gecachte NXDOMAIN, Activeren nog open na recovery reset, of OpenVPN op WAN actief)."
+                )
+                self._schedule_stage_watchdog("dns", delay_ms=20000)
 
         self._safe_ui(_update)
 
@@ -5061,6 +5109,7 @@ class ToonRootGUI:
                 log_fn=self._append_log,
                 on_toon_ip_fn=self._on_dns_toon_ip,
                 on_aws_iot_fn=self._on_dns_aws_iot,
+                on_toon_other_dns_fn=self._on_dns_toon_other,
             )
             self.toon_runtime = ToonRootRuntime(
                 laptop_ip=laptop_ip,

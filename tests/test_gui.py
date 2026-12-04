@@ -527,6 +527,33 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertIsNotNone(gui._update_dialog)
                     self.assertTrue(gui._update_dialog.winfo_exists())
 
+                    # Toon stuurt wel vpn.eneco.toon.eu.lan maar geen feed.hae.int -> specifieke diagnose
+                    gui._reset_live_checks()
+                    gui.toon_runtime = type(
+                        "_FakeRT",
+                        (),
+                        {
+                            "is_running": True,
+                            "laptop_ip": "192.168.99.20",
+                            "bound_payload_port": 80,
+                            "payload_port": 80,
+                        },
+                    )()
+                    gui._on_dns_toon_other("192.168.99.77", "vpn.eneco.toon.eu.lan")
+                    root.update()
+                    self.assertEqual(gui._detected_toon_ip, "192.168.99.77")
+                    self.assertIn("[~]", gui._live_checks["dns"].cget("text"))
+                    self.assertIn("vpn.eneco.toon.eu.lan", gui._live_checks["dns"].cget("text"))
+                    gui._schedule_stage_watchdog("dns", delay_ms=10)
+                    time.sleep(0.03)
+                    root.update()
+                    self.assertIn("NXDOMAIN", gui.live_alert_var.get())
+                    self.assertIn("Activeren", gui.live_alert_var.get())
+
+                    gui._on_dns_toon_ip("192.168.99.77")
+                    root.update()
+                    self.assertTrue(gui._live_checks["dns"].cget("text").startswith("[OK]"))
+
                     gui.toon_runtime = None
                 finally:
                     gui._on_close()
