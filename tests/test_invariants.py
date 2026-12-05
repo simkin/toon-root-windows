@@ -45,19 +45,24 @@ class ContractAndBoundaryInvariantTests(unittest.TestCase):
         probe_fw_tools = _build_toon_fw_tools_probe_script()
         self.assertLessEqual(len(probe_basic), 900)
         self.assertLessEqual(len(probe_inet), 960)
-        self.assertLessEqual(len(probe_fw_tools), 300)
+        self.assertLessEqual(len(probe_fw_tools), 400)
         for mode in ("upgrade", "fix"):
-            fw_cmd = build_firmware_update_remote_cmd(mode)
-            self.assertLessEqual(len(fw_cmd), 400)
-            self.assertNotIn("$", fw_cmd)
-            self.assertNotIn("%", fw_cmd)
-            self.assertNotIn('"', fw_cmd)
-            self.assertNotIn("`", fw_cmd)
-            self.assertIn("PATH=/usr/local/sbin:/usr/sbin:/sbin", fw_cmd)
-            if mode == "fix":
-                self.assertTrue(fw_cmd.endswith("update-rooted.sh -f"))
-            else:
-                self.assertTrue(fw_cmd.endswith("update-rooted.sh"))
+            for fb in ("none", "busybox", "route"):
+                fw_cmd = build_firmware_update_remote_cmd(mode, ip_fallback=fb)
+                self.assertLessEqual(len(fw_cmd), 600)
+                self.assertNotIn("$", fw_cmd)
+                self.assertNotIn("%", fw_cmd)
+                self.assertNotIn('"', fw_cmd)
+                self.assertNotIn("`", fw_cmd)
+                self.assertIn("PATH=", fw_cmd)
+                if fb == "none":
+                    self.assertNotIn("/tmp/tb", fw_cmd)
+                else:
+                    self.assertIn("/tmp/tb", fw_cmd)
+                if mode == "fix":
+                    self.assertTrue(fw_cmd.endswith("update-rooted.sh -f"))
+                else:
+                    self.assertTrue(fw_cmd.endswith("update-rooted.sh"))
 
     def test_shell_scripts_and_rendered_payloads_have_lf_only_and_no_bashisms(self):
         bashism_patterns = (

@@ -78,13 +78,30 @@ MAX_LOG_LINES = 2000
 UPDATE_ROOTED_URL = "https://raw.githubusercontent.com/ToonSoftwareCollective/update-rooted/main/update-rooted.sh"
 
 
-def build_firmware_update_remote_cmd(mode: str = "upgrade") -> str:
-    """Bouw het remote SSH-commando voor update-rooted.sh met volledig login-PATH."""
+def build_firmware_update_remote_cmd(mode: str = "upgrade", *, ip_fallback: str = "none") -> str:
+    """Bouw het remote SSH-commando voor update-rooted.sh; voeg alleen een ip-wrapper toe indien ip ontbreekt."""
     flag = " -f" if mode == "fix" else ""
-    # Dropbear non-login SSH-exec laadt /etc/profile niet (mist /sbin:/usr/sbin voor o.a. ip).
+    base_path = "/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+    # Dropbear non-login SSH-exec laadt /etc/profile niet (mist /sbin:/usr/sbin).
+    if ip_fallback == "busybox":
+        shim = (
+            "mkdir -p /tmp/tb&&printf '#!/bin/sh\\nexec busybox ip \\042\\044@\\042\\n'>/tmp/tb/ip"
+            "&&chmod +x /tmp/tb/ip&&"
+        )
+        run_path = f"/tmp/tb:{base_path}"
+    elif ip_fallback == "route":
+        shim = (
+            "mkdir -p /tmp/tb&&printf '#!/bin/sh\\nroute -n|awk \\047NR>2&&\\0442!=\\0420.0.0.0\\042&&\\0442!=\\042*\\042"
+            "{print \\0441,\\042via\\042,\\0442,\\042dev\\042,\\044NF}\\047\\n'>/tmp/tb/ip&&chmod +x /tmp/tb/ip&&"
+        )
+        run_path = f"/tmp/tb:{base_path}"
+    else:
+        shim = ""
+        run_path = base_path
     return (
-        "[ -f /etc/profile ]&&. /etc/profile >/dev/null 2>&1;"
-        "export PATH=/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin;"
+        f"[ -f /etc/profile ]&&. /etc/profile >/dev/null 2>&1;"
+        f"{shim}"
+        f"export PATH={run_path};"
         f"curl -fNks {UPDATE_ROOTED_URL} -o /root/update-rooted.sh"
         f"&&chmod +x /root/update-rooted.sh&&sh /root/update-rooted.sh{flag}"
     )
@@ -3366,15 +3383,23 @@ class ToonRootGUI:
                     blockers.append(msg)
 
                 if proof.tools_checked:
-                    if proof.missing_fw_tools:
-                        missing_str = ", ".join(proof.missing_fw_tools)
+                    hard_missing = [
+                        t for t in proof.missing_fw_tools
+                        if not (t == "ip" and update_mode == "upgrade" and proof.ip_fallback in ("busybox", "route"))
+                    ]
+                    if hard_missing:
+                        missing_str = ", ".join(hard_missing)
                         msg = (
-                            f"[FOUT] Ontbrekende Toon-commando's in login-PATH (/sbin:/usr/sbin:/bin:/usr/bin): {missing_str}. "
-                            f"Hierdoor faalt update-rooted.sh (bijv. '{proof.missing_fw_tools[0]}: not found'). "
-                            "Installeer het ontbrekende pakket eerst op Toon via SSH (bijv. 'opkg update && opkg install iproute2' als 'ip' ontbreekt)."
+                            f"[FOUT] Ontbrekende Toon-commando's zonder fallback in PATH: {missing_str}. "
+                            f"Hierdoor faalt update-rooted.sh (bijv. '{hard_missing[0]}: not found'). "
+                            "Herstel of installeer eerst de ontbrekende systeemtools op Toon voordat je update."
                         )
                         lines.append(msg)
                         blockers.append(msg)
+                    elif "ip" in proof.missing_fw_tools and update_mode == "upgrade":
+                        lines.append(
+                            f"[INFO] 'ip' ontbreekt in PATH op Toon — gebruikt automatisch '{proof.ip_fallback}' als compatibele route-afhandeling tijdens de update."
+                        )
                     else:
                         lines.append(
                             "[OK] Vereiste Toon firmware-tools aanwezig (ip, openvpn, iptables, wget, unzip, curl, awk)."
@@ -3658,10 +3683,15 @@ class ToonRootGUI:
         )
         pre_box.pack(fill="both", expand=True)
 
-        verified_state: dict[str, object] = {"ok": False, "ip": "", "mode": ""}
+        verified_state: dict[str, object] = {"ok": False, "ip": "", "mode": "", "ip_fallback": "none"}
 
         def _build_remote_cmd() -> str:
-            return build_firmware_update_remote_cmd(mode_var.get())
+            fb = (
+                str(verified_state.get("ip_fallback") or "none")
+                if verified_state.get("ok") and verified_state.get("ip") == fw_ip_var.get().strip()
+                else "none"
+            )
+            return build_firmware_update_remote_cmd(mode_var.get(), ip_fallback=fb)
 
         def _update_stop_btn_state() -> None:
             running = bool(
@@ -3719,7 +3749,12 @@ class ToonRootGUI:
 
                 if can_go:
                     self._ensure_toon_ssh_config_safe(ip)
-                    verified_state.update({"ok": True, "ip": ip, "mode": mode_var.get()})
+                    use_fb = (
+                        proof.ip_fallback
+                        if ("ip" in proof.missing_fw_tools and mode_var.get() == "upgrade")
+                        else "none"
+                    )
+                    verified_state.update({"ok": True, "ip": ip, "mode": mode_var.get(), "ip_fallback": use_fb})
                     btn_launch.configure(state="normal", style="Primary.TButton")
                     pre_status_var.set(
                         f"VEILIG OM TE STARTEN ({proof.arch or '?'} {proof.firmware or '?'}, "

@@ -503,6 +503,7 @@ class ToonRootProof:
     internet_ok: bool | None = None
     tools_checked: bool = False
     missing_fw_tools: tuple[str, ...] = ()
+    ip_fallback: str = "none"
     raw_output: str = ""
     error: str = ""
 
@@ -562,11 +563,13 @@ def _build_toon_probe_script(*, check_internet: bool = False) -> str:
 
 
 def _build_toon_fw_tools_probe_script() -> str:
-    """Controleer apart (<<1024B) welke update-rooted.sh-commando's op Toon aanwezig zijn."""
+    """Controleer apart (<<1024B) welke update-rooted.sh-commando's (en ip-fallback) op Toon aanwezig zijn."""
     return (
         "export PATH=/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin;"
         "M=\"\";for c in ip openvpn iptables wget unzip curl awk;do "
-        "type $c>/dev/null 2>&1||M=\"$M $c\";done;echo MISSING_TOOLS=${M# }"
+        "type $c>/dev/null 2>&1||M=\"$M $c\";done;echo MISSING_TOOLS=${M# };"
+        "F=none;if busybox ip route>/dev/null 2>&1;then F=busybox;"
+        "elif type route>/dev/null 2>&1;then F=route;fi;echo IP_FALLBACK=$F"
     )
 
 
@@ -645,6 +648,7 @@ def run_toon_ssh_probe(
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     tools_checked = False
     missing_fw_tools: tuple[str, ...] = ()
+    ip_fallback = "none"
 
     def _run_ssh_command(env_map: dict[str, str], script_text: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -695,7 +699,10 @@ def run_toon_ssh_probe(
                             tools_checked = True
                             raw_missing = line.split("=", 1)[1].strip()
                             missing_fw_tools = tuple(tok for tok in raw_missing.split() if tok)
-                            break
+                        elif line.startswith("IP_FALLBACK="):
+                            fb_val = line.split("=", 1)[1].strip()
+                            if fb_val in ("none", "busybox", "route"):
+                                ip_fallback = fb_val
     except (OSError, subprocess.SubprocessError) as exc:
         return ToonRootProof(
             toon_ip=ip,
@@ -730,6 +737,7 @@ def run_toon_ssh_probe(
         internet_ok=inet_bool,
         tools_checked=tools_checked,
         missing_fw_tools=missing_fw_tools,
+        ip_fallback=ip_fallback,
         raw_output=stdout.strip(),
         error=err_msg,
     )

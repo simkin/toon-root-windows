@@ -627,7 +627,7 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     can_fix_63, _, blockers_fix_63 = gui._format_root_proof_report(proof_63, update_mode="fix")
                     self.assertTrue(can_fix_63, blockers_fix_63)
 
-                    proof_missing_ip = ToonRootProof(
+                    proof_missing_ip_route = ToonRootProof(
                         toon_ip="192.168.99.55",
                         ssh_reachable=True,
                         root_login_ok=True,
@@ -638,12 +638,32 @@ class GuiAndSelfTestTests(unittest.TestCase):
                         internet_ok=True,
                         tools_checked=True,
                         missing_fw_tools=("ip",),
+                        ip_fallback="route",
+                    )
+                    can_ip_fb, lines_ipfb, blockers_ipfb = gui._format_root_proof_report(
+                        proof_missing_ip_route, require_internet=True, update_mode="upgrade"
+                    )
+                    self.assertTrue(can_ip_fb, blockers_ipfb)
+                    self.assertTrue(any("route-afhandeling" in ln for ln in lines_ipfb))
+
+                    proof_missing_ip_hard = ToonRootProof(
+                        toon_ip="192.168.99.55",
+                        ssh_reachable=True,
+                        root_login_ok=True,
+                        uid="0",
+                        arch="nxt",
+                        firmware="4.9.124",
+                        root_free_kb=45120,
+                        internet_ok=True,
+                        tools_checked=True,
+                        missing_fw_tools=("ip",),
+                        ip_fallback="none",
                     )
                     can_missing_ip, lines_mip, blockers_mip = gui._format_root_proof_report(
-                        proof_missing_ip, require_internet=True, update_mode="upgrade"
+                        proof_missing_ip_hard, require_internet=True, update_mode="upgrade"
                     )
                     self.assertFalse(can_missing_ip)
-                    self.assertTrue(any("iproute2" in b for b in blockers_mip))
+                    self.assertTrue(any("Ontbrekende Toon-commando's zonder fallback" in b for b in blockers_mip))
                     self.assertTrue(any("Ontbrekende Toon-commando's" in ln for ln in lines_mip))
 
                     with patch("toon_root.gui.resolve_ssh_executable", return_value=None):
