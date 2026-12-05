@@ -627,6 +627,29 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     can_fix_63, _, blockers_fix_63 = gui._format_root_proof_report(proof_63, update_mode="fix")
                     self.assertTrue(can_fix_63, blockers_fix_63)
 
+                    proof_missing_ip = ToonRootProof(
+                        toon_ip="192.168.99.55",
+                        ssh_reachable=True,
+                        root_login_ok=True,
+                        uid="0",
+                        arch="nxt",
+                        firmware="4.9.124",
+                        root_free_kb=45120,
+                        internet_ok=True,
+                        tools_checked=True,
+                        missing_fw_tools=("ip",),
+                    )
+                    can_missing_ip, lines_mip, blockers_mip = gui._format_root_proof_report(
+                        proof_missing_ip, require_internet=True, update_mode="upgrade"
+                    )
+                    self.assertFalse(can_missing_ip)
+                    self.assertTrue(any("iproute2" in b for b in blockers_mip))
+                    self.assertTrue(any("Ontbrekende Toon-commando's" in ln for ln in lines_mip))
+
+                    with patch("toon_root.gui.resolve_ssh_executable", return_value=None):
+                        gui._run_preflight_checks()
+                    self.assertIn("Geen SSH-client ('ssh') gevonden", gui.checks_text.get("1.0", "end-1c"))
+
                     gui.toon_runtime = None
                 finally:
                     gui._on_close()

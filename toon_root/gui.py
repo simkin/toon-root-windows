@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -78,21 +79,12 @@ UPDATE_ROOTED_URL = "https://raw.githubusercontent.com/ToonSoftwareCollective/up
 
 
 def build_firmware_update_remote_cmd(mode: str = "upgrade") -> str:
-    """Bouw het remote SSH-commando voor update-rooted.sh met PATH- & ip-compatibiliteit."""
+    """Bouw het remote SSH-commando voor update-rooted.sh met volledig login-PATH."""
     flag = " -f" if mode == "fix" else ""
-    # Dropbear non-login exec mist /sbin:/usr/sbin; 4.9.x mist soms 'ip' (gebruik busybox ip of route -n fallback).
-    # Geen letterlijke $, % of " gebruiken zodat "..." werkt in PowerShell 5/7, Windows CMD, Bash en Zsh.
+    # Dropbear non-login SSH-exec laadt /etc/profile niet (mist /sbin:/usr/sbin voor o.a. ip).
     return (
         "[ -f /etc/profile ]&&. /etc/profile >/dev/null 2>&1;"
         "export PATH=/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin;"
-        "if ! type ip >/dev/null 2>&1;then "
-        "mkdir -p /tmp/tb;"
-        "if busybox ip route >/dev/null 2>&1;then "
-        "printf '#!/bin/sh\\nexec busybox ip \\042\\044@\\042\\n';"
-        "else "
-        "printf '#!/bin/sh\\ncase \\0441 in r*|\\042\\042)route -n|awk \\047NR>2{if(\\0442!=\\0420.0.0.0\\042&&\\0442!=\\042*\\042)print \\0441,\\042via\\042,\\0442,\\042dev\\042,\\044NF;else print \\0441,\\042dev\\042,\\044NF}\\047;;esac\\n';"
-        "fi>/tmp/tb/ip&&chmod +x /tmp/tb/ip&&export PATH=/tmp/tb:/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin;"
-        "fi;"
         f"curl -fNks {UPDATE_ROOTED_URL} -o /root/update-rooted.sh"
         f"&&chmod +x /root/update-rooted.sh&&sh /root/update-rooted.sh{flag}"
     )
@@ -2890,6 +2882,38 @@ class ToonRootGUI:
                 )
             )
 
+        # 6. Lokale systeemtools op deze pc (geen aannames over geïnstalleerde tools)
+        ssh_exe = resolve_ssh_executable()
+        if ssh_exe:
+            entries.append(("ok", f"[OK] OpenSSH-client gevonden: {ssh_exe}\n"))
+        else:
+            has_warn = True
+            if os.name == "nt":
+                ssh_hint = (
+                    "Installeer 'OpenSSH Client' via Windows Instellingen -> Apps -> Optionele onderdelen "
+                    "(of PowerShell Admin: Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0)."
+                )
+            else:
+                ssh_hint = "Installeer 'openssh-client' (Linux) of Xcode Command Line Tools (macOS)."
+            entries.append(
+                (
+                    "warn",
+                    f"[LET OP] Geen SSH-client ('ssh') gevonden: rooten zelf werkt wel, maar 'Test Root (Bewijs)', "
+                    f"'Open SSH' en 'Update Toon Firmware' vereisen SSH. {ssh_hint}\n",
+                )
+            )
+        if os.name == "nt":
+            if shutil.which("powershell"):
+                entries.append(("ok", "[OK] Windows PowerShell beschikbaar voor UAC en interactieve SSH.\n"))
+            else:
+                has_warn = True
+                entries.append(
+                    (
+                        "warn",
+                        "[LET OP] 'powershell' ontbreekt in PATH: automatische UAC-herstart, firewall-regels en PowerShell SSH-vensters werken dan niet.\n",
+                    )
+                )
+
         entries.append(
             (
                 "info",
@@ -3341,6 +3365,21 @@ class ToonRootGUI:
                     lines.append(msg)
                     blockers.append(msg)
 
+                if proof.tools_checked:
+                    if proof.missing_fw_tools:
+                        missing_str = ", ".join(proof.missing_fw_tools)
+                        msg = (
+                            f"[FOUT] Ontbrekende Toon-commando's in login-PATH (/sbin:/usr/sbin:/bin:/usr/bin): {missing_str}. "
+                            f"Hierdoor faalt update-rooted.sh (bijv. '{proof.missing_fw_tools[0]}: not found'). "
+                            "Installeer het ontbrekende pakket eerst op Toon via SSH (bijv. 'opkg update && opkg install iproute2' als 'ip' ontbreekt)."
+                        )
+                        lines.append(msg)
+                        blockers.append(msg)
+                    else:
+                        lines.append(
+                            "[OK] Vereiste Toon firmware-tools aanwezig (ip, openvpn, iptables, wget, unzip, curl, awk)."
+                        )
+
         can_proceed = proof.root_login_ok and len(blockers) == 0
         return can_proceed, lines, blockers
 
@@ -3560,8 +3599,7 @@ class ToonRootGUI:
             "(zie Toon: Instellingen -> Internet). Update je via travelrouter? Herstel eerst DHCP DNS naar automatisch + WAN aan.\n"
             "• PowerShell-instructie voor update-rooted.sh: kies bijv. 5.49.19 of 6.3.30, antwoord exact 'yes' (geen 'y'/'ja') "
             "op alle 3 vragen (download, upgrade én fixes!) en geef pas daarna 'reboot' (stroom NIET loshalen!). "
-            "Vraagt hij na een eerdere afbreking om 'resume (yes) or restart (no)'? Kies 'no' voor een schone start. "
-            "(PATH + ip/route-fallback voor Toon 4.9.124 OpenVPN worden automatisch ingesteld.)"
+            "Vraagt hij na een eerdere afbreking om 'resume (yes) or restart (no)'? Kies 'no' voor een schone start."
         )
         ttk.Label(wrap, text=info_txt, justify="left", wraplength=700, foreground="#1e293b").pack(
             anchor="w", pady=(0, 8)

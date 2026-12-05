@@ -501,6 +501,8 @@ class ToonRootProof:
     root_free_kb: int = 0
     data_free_kb: int = 0
     internet_ok: bool | None = None
+    tools_checked: bool = False
+    missing_fw_tools: tuple[str, ...] = ()
     raw_output: str = ""
     error: str = ""
 
@@ -557,6 +559,15 @@ def _build_toon_probe_script(*, check_internet: bool = False) -> str:
             "curl -fNks -m6 -I https://raw.githubusercontent.com/ToonSoftwareCollective/update-rooted/main/update-rooted.sh>/dev/null&&echo INET=ok||echo INET=fail"
         )
     return ";".join(lines)
+
+
+def _build_toon_fw_tools_probe_script() -> str:
+    """Controleer apart (<<1024B) welke update-rooted.sh-commando's op Toon aanwezig zijn."""
+    return (
+        "export PATH=/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin;"
+        "M=\"\";for c in ip openvpn iptables wget unzip curl awk;do "
+        "type $c>/dev/null 2>&1||M=\"$M $c\";done;echo MISSING_TOOLS=${M# }"
+    )
 
 
 def _safe_int(raw: str) -> int:
@@ -616,7 +627,7 @@ def run_toon_ssh_probe(
 
     remote_script = _build_toon_probe_script(check_internet=check_internet)
     null_known_hosts = "NUL" if os.name == "nt" else "/dev/null"
-    ssh_cmd = [
+    base_ssh_cmd = [
         ssh_exe,
         "-o",
         "StrictHostKeyChecking=no",
@@ -630,10 +641,23 @@ def run_toon_ssh_probe(
         "NumberOfPasswordPrompts=1",
     ]
     for opt_k, opt_v in TOON_SSH_LEGACY_OPTIONS:
-        ssh_cmd.extend(["-o", f"{opt_k}={opt_v}"])
-    ssh_cmd.extend([f"root@{ip}", remote_script])
-
+        base_ssh_cmd.extend(["-o", f"{opt_k}={opt_v}"])
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    tools_checked = False
+    missing_fw_tools: tuple[str, ...] = ()
+
+    def _run_ssh_command(env_map: dict[str, str], script_text: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [*base_ssh_cmd, f"root@{ip}", script_text],
+            env=env_map,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=float(timeout),
+            check=False,
+            creationflags=creationflags,
+        )
+
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             if os.name == "nt":
@@ -652,16 +676,26 @@ def run_toon_ssh_probe(
                 SSH_ASKPASS_REQUIRE="force",
                 DISPLAY="dummy:0",
             )
-            proc = subprocess.run(
-                ssh_cmd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=float(timeout),
-                check=False,
-                creationflags=creationflags,
-            )
+            proc = _run_ssh_command(env, remote_script)
+            stdout = proc.stdout or ""
+            stderr = (proc.stderr or "").strip()
+            kv: dict[str, str] = {}
+            for line in stdout.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    kv[k.strip()] = v.strip()
+
+            uid_val = kv.get("UID", "")
+            root_ok = proc.returncode == 0 and uid_val == "0"
+            if root_ok and check_internet:
+                tools_proc = _run_ssh_command(env, _build_toon_fw_tools_probe_script())
+                if tools_proc.returncode == 0 and tools_proc.stdout:
+                    for line in tools_proc.stdout.splitlines():
+                        if line.startswith("MISSING_TOOLS="):
+                            tools_checked = True
+                            raw_missing = line.split("=", 1)[1].strip()
+                            missing_fw_tools = tuple(tok for tok in raw_missing.split() if tok)
+                            break
     except (OSError, subprocess.SubprocessError) as exc:
         return ToonRootProof(
             toon_ip=ip,
@@ -670,16 +704,6 @@ def run_toon_ssh_probe(
             error=f"Kon Windows ssh niet uitvoeren: {exc}",
         )
 
-    stdout = proc.stdout or ""
-    stderr = (proc.stderr or "").strip()
-    kv: dict[str, str] = {}
-    for line in stdout.splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            kv[k.strip()] = v.strip()
-
-    uid_val = kv.get("UID", "")
-    root_ok = proc.returncode == 0 and uid_val == "0"
     err_msg = ""
     if not root_ok:
         err_msg = stderr or f"SSH gaf code {proc.returncode} (uid={uid_val or '?'})"
@@ -704,6 +728,8 @@ def run_toon_ssh_probe(
         root_free_kb=_safe_int(kv.get("ROOT_FREE_KB", "")),
         data_free_kb=_safe_int(kv.get("DATA_FREE_KB", "")),
         internet_ok=inet_bool,
+        tools_checked=tools_checked,
+        missing_fw_tools=missing_fw_tools,
         raw_output=stdout.strip(),
         error=err_msg,
     )

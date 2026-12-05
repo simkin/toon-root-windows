@@ -274,10 +274,11 @@ class NetworkUtilsTests(unittest.TestCase):
                 ensure_toon_ssh_config(hostnames=("bad host!",), ssh_dir=ssh_dir)
 
     def test_run_toon_ssh_probe_parses_proof_and_handles_failures(self):
-        from toon_root.network_utils import _build_toon_probe_script
+        from toon_root.network_utils import _build_toon_fw_tools_probe_script, _build_toon_probe_script
 
         self.assertLessEqual(len(_build_toon_probe_script(check_internet=False)), 900)
         self.assertLessEqual(len(_build_toon_probe_script(check_internet=True)), 960)
+        self.assertLessEqual(len(_build_toon_fw_tools_probe_script()), 300)
 
         invalid = run_toon_ssh_probe("slecht-ip")
         self.assertFalse(invalid.ssh_reachable)
@@ -307,7 +308,10 @@ class NetworkUtilsTests(unittest.TestCase):
             stderr="",
         )
         with patch("toon_root.network_utils.probe_ssh_banner", return_value=(True, "SSH-2.0-dropbear_2014.66")), patch(
-            "toon_root.network_utils.subprocess.run", return_value=ok_proc
+            "toon_root.network_utils.resolve_ssh_executable", return_value="ssh"
+        ), patch(
+            "toon_root.network_utils.subprocess.run",
+            side_effect=[ok_proc, MagicMock(returncode=0, stdout="MISSING_TOOLS=ip unzip\n", stderr="")],
         ):
             proof = run_toon_ssh_probe("192.168.8.171", check_internet=True)
         self.assertIsInstance(proof, ToonRootProof)
@@ -322,6 +326,18 @@ class NetworkUtilsTests(unittest.TestCase):
         self.assertTrue(proof.iptables_22_persisted)
         self.assertEqual(proof.root_free_kb, 45120)
         self.assertTrue(proof.internet_ok)
+        self.assertTrue(proof.tools_checked)
+        self.assertEqual(proof.missing_fw_tools, ("ip", "unzip"))
+
+        with patch("toon_root.network_utils.probe_ssh_banner", return_value=(True, "SSH-2.0-dropbear_2014.66")), patch(
+            "toon_root.network_utils.resolve_ssh_executable", return_value="ssh"
+        ), patch(
+            "toon_root.network_utils.subprocess.run",
+            side_effect=[ok_proc, MagicMock(returncode=0, stdout="MISSING_TOOLS=\n", stderr="")],
+        ):
+            proof_tools_ok = run_toon_ssh_probe("192.168.8.171", check_internet=True)
+        self.assertTrue(proof_tools_ok.tools_checked)
+        self.assertEqual(proof_tools_ok.missing_fw_tools, ())
 
         bad_sock = MagicMock()
         bad_sock.__enter__.return_value.recv.return_value = b"SSH-2.0-dropbear_2014.66\r\n"

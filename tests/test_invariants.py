@@ -19,6 +19,7 @@ from toon_root.gui import (
 from toon_root.http_servers import ASSETS_DIR, BUNDLED_ASSETS, ToonRootRuntime
 from toon_root.network_utils import (
     TOON_SSH_LEGACY_OPTS,
+    _build_toon_fw_tools_probe_script,
     _build_toon_probe_script,
     _to_windows_short_path,
 )
@@ -41,17 +42,18 @@ class ContractAndBoundaryInvariantTests(unittest.TestCase):
     def test_remote_ssh_commands_fit_safely_below_dropbear_1024_byte_limit(self):
         probe_basic = _build_toon_probe_script(check_internet=False)
         probe_inet = _build_toon_probe_script(check_internet=True)
+        probe_fw_tools = _build_toon_fw_tools_probe_script()
         self.assertLessEqual(len(probe_basic), 900)
         self.assertLessEqual(len(probe_inet), 960)
+        self.assertLessEqual(len(probe_fw_tools), 300)
         for mode in ("upgrade", "fix"):
             fw_cmd = build_firmware_update_remote_cmd(mode)
-            self.assertLessEqual(len(fw_cmd), 900)
+            self.assertLessEqual(len(fw_cmd), 400)
             self.assertNotIn("$", fw_cmd)
             self.assertNotIn("%", fw_cmd)
             self.assertNotIn('"', fw_cmd)
             self.assertNotIn("`", fw_cmd)
             self.assertIn("PATH=/usr/local/sbin:/usr/sbin:/sbin", fw_cmd)
-            self.assertIn("route -n", fw_cmd)
             if mode == "fix":
                 self.assertTrue(fw_cmd.endswith("update-rooted.sh -f"))
             else:
