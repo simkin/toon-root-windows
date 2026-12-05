@@ -3277,7 +3277,8 @@ class ToonRootGUI:
                 elif proof.internet_ok is False:
                     msg = (
                         "[FOUT] Toon heeft vanaf het apparaat geen toegang tot GitHub (raw.githubusercontent.com). "
-                        "Zet Toon eerst op je thuis-Wi-Fi met werkend internet/WAN."
+                        "Zet Toon eerst op je thuis-Wi-Fi met werkend internet (en vul het nieuwe IP uit Toon -> Instellingen -> Internet in), "
+                        "of zet op je travelrouter DHCP DNS terug naar automatisch als je daarop updatet."
                     )
                     lines.append(msg)
                     blockers.append(msg)
@@ -3464,7 +3465,7 @@ class ToonRootGUI:
     def _show_firmware_update_dialog(self) -> None:
         dlg = tk.Toplevel(self.root)
         dlg.title("Toon Firmware Updaten (via SSH + Veiligheidschecks)")
-        dlg.geometry("720x560")
+        dlg.geometry("740x610")
         dlg.transient(self.root)
 
         wrap = ttk.Frame(dlg, padding=14)
@@ -3472,18 +3473,20 @@ class ToonRootGUI:
 
         ttk.Label(
             wrap,
-            text="Optioneel na rooten (bijv. 4.9.124 recovery -> 5.x voor ToonStore & TSC-menu)",
+            text="Optioneel na rooten (bijv. 4.9.124 recovery -> 5.49.19 / 6.3.30 voor ToonStore & TSC-menu)",
             font=("Segoe UI", 10, "bold"),
-            wraplength=680,
+            wraplength=700,
         ).pack(anchor="w", pady=(0, 8))
 
         info_txt = (
             "Dit voert eerst verplichte veiligheidschecks uit (SSH root, schijfruimte, internet en lokale servers) "
             "voordat update-rooted.sh gestart mag worden.\n"
-            "• Zorg dat Toon op normaal internet/Wi-Fi zit (niet meer op offline test-VLAN).\n"
-            "• Haal tijdens de update de stroom NIET van de Toon."
+            "• Zet Toon op normaal internet/Wi-Fi (bijv. thuis-Wi-Fi) en vul Toon's huidige IP in "
+            "(zie Toon: Instellingen -> Internet). Update je via travelrouter? Herstel eerst DHCP DNS naar automatisch + WAN aan.\n"
+            "• PowerShell-instructie voor update-rooted.sh: kies bijv. 5.49.19 of 6.3.30, antwoord exact 'yes' (geen 'y'/'ja') "
+            "op alle 3 vragen (download, upgrade én fixes!) en geef pas daarna 'reboot' (stroom NIET loshalen!)."
         )
-        ttk.Label(wrap, text=info_txt, justify="left", wraplength=680, foreground="#1e293b").pack(
+        ttk.Label(wrap, text=info_txt, justify="left", wraplength=700, foreground="#1e293b").pack(
             anchor="w", pady=(0, 8)
         )
 
