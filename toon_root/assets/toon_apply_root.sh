@@ -138,7 +138,7 @@ install_dropbear_and_password() {
     if [ ! -d /etc/dropbear ]; then
         mkdir -p /etc/dropbear
     fi
-    if [ ! -s /etc/dropbear/dropbear_rsa_host_key ] && command -v dropbearkey >/dev/null 2>&1; then
+    if [ ! -s /etc/dropbear/dropbear_rsa_host_key ] && type dropbearkey >/dev/null 2>&1; then
         dropbearkey -t rsa -f /etc/dropbear/dropbear_rsa_host_key >> "$LOG_FILE" 2>&1 || true
     fi
 
@@ -285,7 +285,7 @@ install_bundled_qml_app() {
     APP="$1"
     OPKG_REMOVE="${2:-0}"
     [ -n "$ASSET_BASE_URL" ] || return 1
-    VER=$(curl -fNks --connect-timeout 3 --max-time 12 "${ASSET_BASE_URL}/${APP}-version.txt" | tr -d '\r\n')
+    VER=$(curl -fNks --connect-timeout 3 --max-time 20 "${ASSET_BASE_URL}/${APP}-version.txt" | tr -d '\r\n')
     case "$VER" in
         "" | *[!A-Za-z0-9._-]*)
             log_msg "[WARN] Invalid version string for ${APP}"
@@ -299,8 +299,23 @@ install_bundled_qml_app() {
     if curl -fNks --connect-timeout 3 --max-time 20 "${ASSET_BASE_URL}/${APP}.tar.gz" -o "${TMP_APP_DIR}/${APP}.tar.gz" && \
        tar -xzf "${TMP_APP_DIR}/${APP}.tar.gz" -C "$TMP_APP_DIR"; then
         rm -f "${TMP_APP_DIR}/${APP}.tar.gz"
-        APPDIR=$(find "$TMP_APP_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-        if [ -n "$APPDIR" ] && [ -n "$(find "$APPDIR" -maxdepth 1 \( -name '*.qml' -o -name '*.sh' \) 2>/dev/null | head -n 1)" ]; then
+        APPDIR=""
+        for _d in "${TMP_APP_DIR}"/*; do
+            if [ -d "$_d" ]; then
+                APPDIR="$_d"
+                break
+            fi
+        done
+        HAS_APP_FILES=0
+        if [ -n "$APPDIR" ]; then
+            for _f in "$APPDIR"/*.qml "$APPDIR"/*.sh; do
+                if [ -e "$_f" ]; then
+                    HAS_APP_FILES=1
+                    break
+                fi
+            done
+        fi
+        if [ -n "$APPDIR" ] && [ "$HAS_APP_FILES" = "1" ]; then
             FREE_KB=$(df -k /qmf/qml/apps 2>/dev/null | tail -n 1 | awk '{print $4}')
             if [ -n "$FREE_KB" ] && [ "$FREE_KB" -lt 128 ] 2>/dev/null; then
                 log_msg "[WARN] Very little free space on /qmf/qml/apps (${FREE_KB} KB) for ${APP}"

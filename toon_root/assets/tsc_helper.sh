@@ -65,7 +65,13 @@ toonstore_install() {
         if curl -NLks --connect-timeout 3 --max-time 30 "https://api.github.com/repos/ToonSoftwareCollective/${APP}/tarball/${APPVERSION}" -o "/tmp/${APP}-${APPVERSION}/${APP}.tar.gz" && \
            tar -xzf "/tmp/${APP}-${APPVERSION}/${APP}.tar.gz" -C "/tmp/${APP}-${APPVERSION}"; then
             rm -f "/tmp/${APP}-${APPVERSION}/${APP}.tar.gz"
-            APPDIR=$(find "/tmp/${APP}-${APPVERSION}" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            APPDIR=""
+            for _d in "/tmp/${APP}-${APPVERSION}"/*; do
+                if [ -d "$_d" ]; then
+                    APPDIR="$_d"
+                    break
+                fi
+            done
             if [ -n "$APPDIR" ] && [ -e "$APPDIR" ]; then
                 toonstore_remove "$APP"
                 if mv "$APPDIR" "/qmf/qml/apps/${APP}-${APPVERSION}"; then

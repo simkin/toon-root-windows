@@ -55,6 +55,7 @@ from toon_root.network_utils import (
     run_toon_ssh_probe,
     suggest_static_ip_in_subnet,
     validate_subnet_cidr,
+    _to_windows_short_path,
 )
 from toon_root.profile_store import SiteProfile, SiteProfileStore
 from toon_root.updater import (
@@ -368,6 +369,7 @@ class ToonRootGUI:
         self._log_poll_ip: str = ""
         self._log_poll_seen_lines: list[str] = []
         self._ssh_config_saved_ips: set[str] = set()
+        self._pending_close_cleanup: bool = False
         self._payload_watchdog_id: str | None = None
         self._stage_state: dict[str, bool] = {
             "dns": False,
@@ -1845,11 +1847,13 @@ class ToonRootGUI:
         if is_windows_admin():
             messagebox.showinfo("Al Administrator", "Deze applicatie draait al met Administrator-rechten.")
             return
-        script_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "toon_root_windows.py"))
-        exe_esc = sys.executable.replace("'", "''")
+        script_path = _to_windows_short_path(
+            Path(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "toon_root_windows.py")))
+        )
+        exe_esc = _to_windows_short_path(Path(sys.executable)).replace("'", "''")
         script_esc = script_path.replace("'", "''")
         ps_cmd = (
-            f"Start-Process -FilePath '{exe_esc}' -ArgumentList '-B','{script_esc}' -Verb RunAs -PassThru | Out-Null"
+            f"Start-Process -FilePath '{exe_esc}' -ArgumentList '-B \"{script_esc}\"' -Verb RunAs -PassThru | Out-Null"
         )
         self.set_status("Bevestig het Administrator-venster (UAC) om verhoogd opnieuw te starten...")
 
@@ -2734,7 +2738,7 @@ class ToonRootGUI:
                     f"[FOUT] Ongeldig Upstream DNS IPv4-adres: '{upstream_dns}'. Tip: laat dit gewoon op 1.1.1.1 staan (werkt ook offline).\n",
                 )
             )
-        elif is_self_loop_upstream("0.0.0.0", upstream_dns, selected_ip):
+        elif is_self_loop_upstream("0.0.0.0", upstream_dns, selected_ip, local_ips=ips):
             has_error = True
             entries.append(
                 (
@@ -3103,7 +3107,14 @@ class ToonRootGUI:
             btn.configure(style="Primary.TButton" if key == active_preset else "TButton")
 
         if self.toon_runtime is not None and norm:
+            prev_norm = self.toon_runtime.payload_cmd.replace("\r\n", "\n").replace("\r", "\n").strip()
             self.toon_runtime.update_payload_cmd(raw.strip())
+            if norm != prev_norm and not self._stage_state["payload_done"]:
+                self.toon_runtime.reset_payload_tracking()
+                self._stage_state["payload"] = False
+                self._set_live_check("payload", False, "4. Bootstrap-script opgehaald door Toon")
+                self._set_live_check("toon_log", False, "5. Script-uitvoering (/rsrc/log) & live SSH/TSC-bewijs")
+                self._stop_toon_log_polling()
             if announce:
                 self._append_log("Actieve payload op draaiende Payload-server direct bijgewerkt.")
         self._update_exec_summary()
@@ -3589,7 +3600,7 @@ class ToonRootGUI:
                 return
             _invalidate_checks()
             _update_stop_btn_state()
-            require_inet = mode_var.get() == "upgrade"
+            require_inet = True
             servers_running = bool(
                 (self.dns_server and self.dns_server.is_running)
                 or (self.toon_runtime and self.toon_runtime.is_running)
@@ -4069,6 +4080,9 @@ class ToonRootGUI:
     def _finish_unifi_success(self, result: object, on_success: Callable[[object], None]) -> None:
         self._set_unifi_busy(False)
         on_success(result)
+        if self._pending_close_cleanup and not self._is_closing:
+            self._pending_close_cleanup = False
+            self._on_close()
 
     def _finish_unifi_error(
         self, exc: Exception, on_error: Callable[[Exception], None] | None
@@ -4081,6 +4095,9 @@ class ToonRootGUI:
             on_error(exc)
         else:
             messagebox.showerror("UniFi Fout", str(exc))
+        if self._pending_close_cleanup and not self._is_closing:
+            self._pending_close_cleanup = False
+            self._on_close()
 
     def _unifi_connect_and_verify(self) -> None:
         is_cloud = self.conn_mode_var.get() == "cloud"
@@ -4704,7 +4721,8 @@ class ToonRootGUI:
                     True,
                     f"2. Service Center actief — token aangevraagd door {detail}",
                 )
-                self._set_step_state("toon_contact", "active")
+                if not self._stage_state["upgrade"]:
+                    self._set_step_state("toon_contact", "active")
                 if not self._stage_state["upgrade"] and not self._stage_state["activation_done"]:
                     self._clear_live_alert()
                     self._schedule_stage_watchdog("upgrade", delay_ms=25000)
@@ -4717,7 +4735,8 @@ class ToonRootGUI:
                     True,
                     f"2. Service Center actief — Boxtalk/activatie ({detail})",
                 )
-                self._set_step_state("toon_contact", "active")
+                if not self._stage_state["upgrade"]:
+                    self._set_step_state("toon_contact", "active")
                 if event_name == "register_quby" and not self._stage_state["upgrade"]:
                     self._stage_state["activation_done"] = True
                     self._show_live_alert(
@@ -4836,7 +4855,6 @@ class ToonRootGUI:
             self.set_status(f"Root NIET bewezen op {toon_ip} — live SSH-verificatie mislukt.")
             return
 
-        self._stage_state["payload_done"] = True
         self._detected_toon_ip = proof.toon_ip
         self._ensure_toon_ssh_config_safe(proof.toon_ip)
         self.toon_ssh_var.set(f"Toon IP: {proof.toon_ip}  |  SSH: ssh root@{proof.toon_ip} (wachtwoord: toon)")
@@ -4868,6 +4886,13 @@ class ToonRootGUI:
             self.set_status(f"SSH werkt op {proof.toon_ip} (uid=0), maar controleer waarschuwingen in het rapport.")
             return
 
+        self._stage_state["payload_done"] = True
+        extra_ui_note = ""
+        if self.extra_ui_var.get() in ("freetoon", "retoon") and self.extra_ui_auto_switch_var.get():
+            extra_ui_note = (
+                f"\nLet op: {self.extra_ui_var.get().upper()} downloadt/start nu op de achtergrond op Toon — "
+                "wacht ~30-60s met 'Stop Alles' / opruimen van test-Wi-Fi (zet Toon voor ReToon bij voorkeur op thuis-Wi-Fi)."
+            )
         self._set_step_state("payload", "done")
         self._set_live_check(
             "toon_log",
@@ -4877,7 +4902,8 @@ class ToonRootGUI:
         self._show_live_alert(
             f"BEWEZEN! Live SSH als root (uid=0), Dropbear en /usr/bin/tsc draaien op {proof.toon_ip} "
             f"({proof.arch or '?'} {proof.firmware or '?'}). Je kunt nu op 'Stop Alles' klikken."
-            + fw_note,
+            + fw_note
+            + extra_ui_note,
             level="info",
         )
         self.set_status(f"Root bewezen op {proof.toon_ip} (uid=0, SSH + TSC geverifieerd).")
@@ -4899,6 +4925,8 @@ class ToonRootGUI:
         self._log_poll_stop = stop_evt
         self._log_poll_ip = toon_ip
 
+        expect_root = "toon_apply_root.sh" in self.payload_editor.get("1.0", "end-1c")
+
         def _poll() -> None:
             seen_lines = list(self._log_poll_seen_lines)
             saw_log = False
@@ -4910,9 +4938,21 @@ class ToonRootGUI:
                     return
                 try:
                     resp = requests.get(url, timeout=1.5)
+                    if stop_evt.is_set() or self._is_closing:
+                        return
                     if resp.status_code == 200 and resp.text:
+                        joined = resp.text
+                        is_root_log = (
+                            "Downloading toon_apply_root.sh" in joined
+                            or "Rooting your Toon" in joined
+                            or "Local root script checks passed" in joined
+                            or "Finished fixing files" in joined
+                        )
+                        if expect_root and not is_root_log and idx < 10:
+                            stop_evt.wait(1.0)
+                            continue
                         saw_log = True
-                        lines = [ln for ln in resp.text.splitlines() if ln.strip()]
+                        lines = [ln for ln in joined.splitlines() if ln.strip()]
                         if len(lines) < len(seen_lines) or lines[: len(seen_lines)] != seen_lines:
                             seen_lines = []
                         new_lines = lines[len(seen_lines) :]
@@ -4920,7 +4960,6 @@ class ToonRootGUI:
                             self._append_log(f"[TOON /rsrc/log] {ln}")
                         seen_lines = lines
                         self._log_poll_seen_lines = lines
-                        joined = resp.text
                         if "Finished fixing files" in joined or "### Reached End Of Job ###" in joined:
                             is_rooted = (
                                 "Finished fixing files" in joined
@@ -4930,40 +4969,47 @@ class ToonRootGUI:
                             is_diag = "Diagnose gestart" in joined
                             warn_lines = [ln for ln in lines if "[WARN]" in ln or "[FAIL]" in ln]
 
-                            if is_rooted:
-                                self._safe_ui(
-                                    lambda: (
-                                        self._set_live_check(
-                                            "toon_log",
-                                            False,
-                                            f"5. Root-script klaar op {toon_ip} — voer nu verplichte live SSH-check uit...",
-                                            prefix="[~]",
-                                            fg="#1e40af",
-                                        ),
-                                        self.set_status(
-                                            f"Script afgerond op {toon_ip} — live SSH-bewijs (uid=0) controleren..."
-                                        ),
+                            if is_rooted or expect_root:
+                                def _pending_probe_ui() -> None:
+                                    if stop_evt.is_set() or self._is_closing:
+                                        return
+                                    self._set_live_check(
+                                        "toon_log",
+                                        False,
+                                        f"5. Root-script klaar op {toon_ip} — voer nu verplichte live SSH-check uit...",
+                                        prefix="[~]",
+                                        fg="#1e40af",
                                     )
-                                )
+                                    self.set_status(
+                                        f"Script afgerond op {toon_ip} — live SSH-bewijs (uid=0) controleren..."
+                                    )
+
+                                self._safe_ui(_pending_probe_ui)
                                 if stop_evt.wait(1.0) or self._is_closing:
                                     return
                                 proof = run_toon_ssh_probe(toon_ip, check_internet=False, timeout=10.0)
                                 if stop_evt.is_set() or self._is_closing:
                                     return
-                                self._safe_ui(
-                                    lambda p=proof, w=warn_lines: self._apply_live_root_verification(
+
+                                def _apply_probe_ui(p=proof, w=warn_lines) -> None:
+                                    if stop_evt.is_set() or self._is_closing:
+                                        return
+                                    self._apply_live_root_verification(
                                         toon_ip,
                                         p,
                                         w,
                                         timed_out=False,
                                         saw_log=True,
                                     )
-                                )
+
+                                self._safe_ui(_apply_probe_ui)
                                 return
 
                             def _done_nonroot_ui() -> None:
-                                self._stage_state["payload_done"] = True
-                                self._set_step_state("payload", "done")
+                                if stop_evt.is_set() or self._is_closing:
+                                    return
+                                self._stage_state["payload_done"] = False
+                                self._set_step_state("payload", "active")
                                 if is_diag:
                                     self._set_live_check(
                                         "toon_log",
@@ -5002,7 +5048,11 @@ class ToonRootGUI:
                             phase_text = "5. Toon bezig — apparaat herkend, SSH (dropbear) installeren..."
                         if phase_text:
                             self._safe_ui(
-                                lambda txt=phase_text: self._set_live_check("toon_log", False, txt)
+                                lambda txt=phase_text: (
+                                    None
+                                    if (stop_evt.is_set() or self._is_closing)
+                                    else self._set_live_check("toon_log", False, txt)
+                                )
                             )
                 except Exception as exc:
                     if not conn_err_logged and idx >= 3 and not saw_log:
@@ -5018,15 +5068,18 @@ class ToonRootGUI:
                 proof = run_toon_ssh_probe(toon_ip, check_internet=False, timeout=8.0)
                 if stop_evt.is_set() or self._is_closing:
                     return
-                self._safe_ui(
-                    lambda p=proof, w=warn_lines, sl=saw_log: self._apply_live_root_verification(
+                def _apply_timeout_probe_ui(p=proof, w=warn_lines, sl=saw_log) -> None:
+                    if stop_evt.is_set() or self._is_closing:
+                        return
+                    self._apply_live_root_verification(
                         toon_ip,
                         p,
                         w,
                         timed_out=True,
                         saw_log=sl,
                     )
-                )
+
+                self._safe_ui(_apply_timeout_probe_ui)
 
         thr = threading.Thread(target=_poll, name="ToonLogPoller", daemon=True)
         self._log_poll_thread = thr
@@ -5063,7 +5116,8 @@ class ToonRootGUI:
                 True,
                 f"1. DNS feed.hae.int opgevraagd door {client_ip}",
             )
-            self._set_step_state("toon_contact", "active")
+            if not self._stage_state["upgrade"]:
+                self._set_step_state("toon_contact", "active")
             if not self._stage_state["sc"]:
                 self._clear_live_alert()
                 self._schedule_stage_watchdog("sc", delay_ms=25000)
@@ -5144,7 +5198,7 @@ class ToonRootGUI:
             messagebox.showerror("Ongeldige DNS", "Upstream DNS moet een geldig IPv4-adres zijn (bijv. 1.1.1.1).")
             self.notebook.select(0)
             return
-        if is_self_loop_upstream("0.0.0.0", upstream_dns, laptop_ip):
+        if is_self_loop_upstream("0.0.0.0", upstream_dns, laptop_ip, local_ips=get_local_ipv4_addresses()):
             messagebox.showerror(
                 "Ongeldige Upstream DNS",
                 f"Upstream DNS ({upstream_dns}) mag niet verwijzen naar 127.0.0.1 of het geselecteerde Laptop-IP ({laptop_ip}), omdat dit een DNS-lus veroorzaakt.\n\nGebruik bijv. 1.1.1.1 of 8.8.8.8.",
@@ -5277,6 +5331,7 @@ class ToonRootGUI:
                 on_toon_ip_fn=self._on_dns_toon_ip,
                 on_aws_iot_fn=self._on_dns_aws_iot,
                 on_toon_other_dns_fn=self._on_dns_toon_other,
+                local_ips=tuple(get_local_ipv4_addresses()),
             )
             self.toon_runtime = ToonRootRuntime(
                 laptop_ip=laptop_ip,
@@ -5490,6 +5545,8 @@ class ToonRootGUI:
             if isinstance(data.get("use_1_1_inject"), bool):
                 self.use_1_1_inject_var.set(data["use_1_1_inject"])
             self._refresh_extra_ui_controls()
+            if self.extra_ui_var.get() in ("freetoon", "retoon"):
+                self._set_root_payload()
         finally:
             self._loading_settings = False
 
@@ -5708,6 +5765,10 @@ class ToonRootGUI:
             if choice is None:
                 return
             if choice is True:
+                if self._unifi_busy:
+                    self._pending_close_cleanup = True
+                    self.set_status("Wacht op lopende UniFi-taak en ruimt daarna test-VLAN/Wi-Fi op...")
+                    return
                 self._unifi_cleanup(on_complete=self._finalize_close)
                 return
 

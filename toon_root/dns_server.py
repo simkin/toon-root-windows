@@ -27,9 +27,17 @@ INTERCEPT_DOMAINS = frozenset({INTERCEPT_DOMAIN, SHORT_PAYLOAD_DOMAIN})
 TOON_TELEMETRY_DOMAINS = frozenset({"toon.eu", "quby.nl", "hae.int"})
 
 
+def _strip_local_search_suffix(host: str) -> str:
+    clean = (host or "").rstrip(".").lower()
+    for suffix in (".lan", ".local", ".home"):
+        if clean.endswith(suffix):
+            return clean[: -len(suffix)]
+    return clean
+
+
 def is_intercept_domain(qname: str) -> bool:
-    """Controleer of een domeinnaam feed.hae.int of r.t (incl. lokale search-suffix zoals r.t.lan) is."""
-    host = (qname or "").rstrip(".").lower()
+    """Controleer of een domeinnaam feed.hae.int of r.t (incl. lokale search-suffix zoals .lan) is."""
+    host = _strip_local_search_suffix(qname)
     return host in INTERCEPT_DOMAINS or host.startswith(f"{SHORT_PAYLOAD_DOMAIN}.")
 
 
@@ -41,17 +49,18 @@ def is_blocked_domain(qname: str) -> bool:
 
 def is_toon_telemetry_domain(qname: str) -> bool:
     """Controleer of een domeinnaam bij Toon/Quby hoort (bijv. vpn.eneco.toon.eu of ping.quby.nl)."""
-    host = (qname or "").rstrip(".").lower()
+    host = _strip_local_search_suffix(qname)
     if not host:
         return False
-    for suffix in (".lan", ".local", ".home"):
-        if host.endswith(suffix):
-            host = host[: -len(suffix)]
-            break
     return any(host == dom or host.endswith(f".{dom}") for dom in TOON_TELEMETRY_DOMAINS)
 
 
-def is_self_loop_upstream(listen_ip: str, upstream_dns: str, target_ip: str = "") -> bool:
+def is_self_loop_upstream(
+    listen_ip: str,
+    upstream_dns: str,
+    target_ip: str = "",
+    local_ips: tuple[str, ...] | list[str] | None = None,
+) -> bool:
     """Detecteer of doorsturen naar upstream_dns een DNS-lus naar deze server zelf oplevert."""
     up = (upstream_dns or "").strip()
     listen = (listen_ip or "").strip()
@@ -61,7 +70,12 @@ def is_self_loop_upstream(listen_ip: str, upstream_dns: str, target_ip: str = ""
     if up == listen:
         return True
     if listen == "0.0.0.0":
-        return up == "127.0.0.1" or (bool(target) and up == target)
+        candidates = {"127.0.0.1"}
+        if target:
+            candidates.add(target)
+        if local_ips:
+            candidates.update(ip.strip() for ip in local_ips if ip and ip.strip())
+        return up in candidates
     return False
 
 
@@ -186,6 +200,7 @@ class LocalDNSServer:
         on_feed_hit_fn: Callable[[str], None] | None = None,
         on_aws_iot_fn: Callable[[str, str], None] | None = None,
         on_toon_other_dns_fn: Callable[[str, str], None] | None = None,
+        local_ips: tuple[str, ...] | list[str] | None = None,
     ):
         self.listen_ip = listen_ip
         self.listen_port = int(listen_port)
@@ -197,6 +212,20 @@ class LocalDNSServer:
         self.on_feed_hit = on_feed_hit_fn
         self.on_aws_iot = on_aws_iot_fn
         self.on_toon_other_dns = on_toon_other_dns_fn
+        if local_ips is not None:
+            self.local_ips = tuple(ip for ip in local_ips if ip)
+        elif listen_ip == "0.0.0.0":
+            try:
+                host_ips = {
+                    info[4][0]
+                    for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+                    if info and info[4]
+                }
+                self.local_ips = tuple(sorted(host_ips))
+            except OSError:
+                self.local_ips = ()
+        else:
+            self.local_ips = ()
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -280,7 +309,7 @@ class LocalDNSServer:
         self.log("DNS-server gestopt.")
 
     def _forward_query(self, raw_data: bytes) -> bytes | None:
-        if is_self_loop_upstream(self.listen_ip, self.upstream_dns, self.target_ip):
+        if is_self_loop_upstream(self.listen_ip, self.upstream_dns, self.target_ip, local_ips=self.local_ips):
             self.log(
                 f"DNS upstream geblokkeerd ({self.upstream_dns}): zou naar deze DNS-server zelf doorsturen."
             )

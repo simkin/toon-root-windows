@@ -352,6 +352,11 @@ class ToonRootRuntime:
         with self._lock:
             self.payload_cmd = payload_cmd
 
+    def reset_payload_tracking(self) -> None:
+        """Reset payload_delivered zodat een nieuwe run (bijv. na Test-payload) opnieuw bewaakt wordt."""
+        with self._lock:
+            self._payload_delivered = False
+
     @property
     def commonname(self) -> str:
         with self._lock:
@@ -624,7 +629,7 @@ class ToonRootRuntime:
 
         if prefer_latest:
             if not already_checked:
-                ok, _meta, msg = fetch_latest_extra_app(app_name, timeout=3.0)
+                ok, _meta, msg = fetch_latest_extra_app(app_name, timeout=2.0)
                 self.log(msg if ok else f"[Fallback] {msg}")
             cached_meta = _read_cached_extra_app_meta(app_name, verify_archive=True)
             cached_tar = CACHE_DIR / f"{app_name}-latest.tar.gz"
@@ -686,8 +691,11 @@ class ToonRootRuntime:
                 data = text.encode("utf-8")
             return 200, ctype, data, asset_name
 
-        script_body = self.render_payload_script().encode("utf-8")
-        return 200, "text/x-shellscript; charset=utf-8", script_body, None
+        if clean_path in ("", "/", "/payload.sh"):
+            script_body = self.render_payload_script().encode("utf-8")
+            return 200, "text/x-shellscript; charset=utf-8", script_body, None
+
+        return 404, "text/plain; charset=utf-8", b"Not Found", "__ignored__"
 
     def record_payload_delivery(
         self,
@@ -701,7 +709,7 @@ class ToonRootRuntime:
         listen_port: int | None = None,
     ) -> None:
         """Log payload- of asset-download en werk runtime-events bij."""
-        if is_selftest:
+        if is_selftest or asset_name == "__ignored__":
             return
         port_used = listen_port or self.bound_payload_port or self.payload_port
         if asset_name is not None:
@@ -710,6 +718,14 @@ class ToonRootRuntime:
                 self._emit_event("asset_delivered", f"{client_ip}|{asset_name}")
             else:
                 self.log(f"PAYLOAD-ASSET ({port_used}) onbekend verzoek ({status_code}) van {client_ip}: {path}")
+            return
+
+        clean_path = (path or "/").split("?", 1)[0]
+        if clean_path in ("", "/", "/payload.sh") and user_agent.startswith("Mozilla/"):
+            self.log(
+                f"PAYLOAD-TEST ({port_used}) handmatige browser-check vanaf {client_ip} op {path} "
+                f"(ua={user_agent[:60]}) — genegeerd voor Toon-status."
+            )
             return
 
         self._mark_payload_delivered()

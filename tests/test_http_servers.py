@@ -372,7 +372,7 @@ class HttpServersTests(unittest.TestCase):
     def test_service_center_port_also_serves_payload_and_supports_shared_port(self):
         events: list[tuple[str, str]] = []
 
-        def _invoke_handler_get(handler_cls, path: str, user_agent: str = "Mozilla/5.0") -> bytes:
+        def _invoke_handler_get(handler_cls, path: str, user_agent: str = "curl/7.50.0") -> bytes:
             out = io.BytesIO()
             req = (
                 f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: {user_agent}\r\n\r\n"

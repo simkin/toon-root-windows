@@ -514,6 +514,10 @@ class GuiAndSelfTestTests(unittest.TestCase):
                         notes="Nieuwe update",
                         message="Nieuwe versie beschikbaar: v9.9.9",
                     )
+                    wait_start = time.monotonic() + 5.0
+                    while gui._update_check_busy and time.monotonic() < wait_start:
+                        root.update()
+                        time.sleep(0.02)
                     with patch("toon_root.gui.check_for_app_update", return_value=fake_upd):
                         gui._check_for_updates_async(user_initiated=False)
                         deadline = time.monotonic() + 2.0
@@ -588,6 +592,7 @@ class GuiAndSelfTestTests(unittest.TestCase):
                         activated_persisted=True,
                     )
                     gui._apply_live_root_verification("192.168.99.77", partial_proof, [])
+                    self.assertFalse(gui._stage_state["payload_done"])
                     self.assertTrue(gui._live_checks["toon_log"].cget("text").startswith("[!]"))
                     self.assertIn("/usr/bin/tsc ontbreekt", gui.live_alert_var.get())
                     self.assertEqual(gui._step_badges["payload"].cget("bg"), "#fef3c7")

@@ -188,6 +188,7 @@ def get_default_gateway_ipv4() -> str | None:
                 text=True,
                 timeout=2.0,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             match = re.search(
                 r"0\.0\.0\.0\s+0\.0\.0\.0\s+(\d{1,3}(?:\.\d{1,3}){3})",
@@ -285,6 +286,7 @@ def get_port_owners(port: int, proto: str = "udp") -> list[str]:
             text=True,
             timeout=3.0,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return []
@@ -307,6 +309,7 @@ def get_port_owners(port: int, proto: str = "udp") -> list[str]:
                 text=True,
                 timeout=2.0,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             first_line = (tl.stdout or "").strip().splitlines()[0] if (tl.stdout or "").strip() else ""
             if first_line.startswith('"'):
@@ -403,7 +406,6 @@ def is_windows_admin() -> bool:
 
 TOON_SSH_LEGACY_OPTIONS: tuple[tuple[str, str], ...] = (
     ("HostKeyAlgorithms", "+ssh-rsa"),
-    ("PubkeyAcceptedAlgorithms", "+ssh-rsa"),
     ("KexAlgorithms", "+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1"),
     ("MACs", "+hmac-sha1,hmac-md5"),
     ("Ciphers", "+aes128-cbc,3des-cbc"),
