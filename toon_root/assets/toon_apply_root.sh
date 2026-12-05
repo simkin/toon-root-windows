@@ -109,13 +109,16 @@ install_dropbear_and_password() {
     if [ -f /etc/shadow ] && grep -q "^root:" /etc/shadow 2>/dev/null; then
         TARGET_AUTH="/etc/shadow"
         AUTH_BAK="${BACKUP_DIR}/shadow.bak"
-        # Zorg dat /etc/passwd 'root:x:' gebruikt zodat Dropbear /etc/shadow leest
-        if grep -q "^root:[!*]:" /etc/passwd 2>/dev/null; then
+        # Zorg dat /etc/passwd 'root:x:' gebruikt (ook bij DISABLED/!/*) zodat Dropbear /etc/shadow leest
+        if grep -q "^root:" /etc/passwd 2>/dev/null && ! grep -q "^root:x:" /etc/passwd 2>/dev/null; then
             sed -i 's#^root:[^:]*:#root:x:#' /etc/passwd
         fi
     else
         TARGET_AUTH="/etc/passwd"
         AUTH_BAK="${BACKUP_DIR}/passwd.bak"
+    fi
+    if [ -f /etc/passwd ]; then
+        sed -i '/^root:/s#:[^:]*nologin$#:/bin/sh#; /^root:/s#:[^:]*false$#:/bin/sh#' /etc/passwd
     fi
     if [ -f "$TARGET_AUTH" ]; then
         sed -i "s#^root:[^:]*:#root:${ROOT_PASS_HASH}:#" "$TARGET_AUTH"

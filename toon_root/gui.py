@@ -366,6 +366,7 @@ class ToonRootGUI:
         self._log_poll_stop: threading.Event | None = None
         self._log_poll_thread: threading.Thread | None = None
         self._log_poll_ip: str = ""
+        self._log_poll_seen_lines: list[str] = []
         self._ssh_config_saved_ips: set[str] = set()
         self._payload_watchdog_id: str | None = None
         self._stage_state: dict[str, bool] = {
@@ -2510,6 +2511,7 @@ class ToonRootGUI:
     def _reset_live_checks(self) -> None:
         self._cancel_payload_watchdog()
         self._stop_toon_log_polling()
+        self._log_poll_seen_lines = []
         self._clear_live_alert()
         for k in self._stage_state:
             self._stage_state[k] = False
@@ -4722,6 +4724,11 @@ class ToonRootGUI:
                     f"GetUpgrade verstuurd ({fw_desc}) — wacht tot Toon payload ophaalt..."
                 )
             elif event_name == "payload_delivered":
+                if self._stage_state["payload_done"]:
+                    self._append_log(
+                        f"Payload opnieuw opgevraagd door Toon ({detail}), al afgerond in deze sessie — overgeslagen."
+                    )
+                    return
                 self._stage_state["payload"] = True
                 self._cancel_payload_watchdog()
                 self._clear_live_alert()
@@ -4761,7 +4768,7 @@ class ToonRootGUI:
         self._log_poll_ip = toon_ip
 
         def _poll() -> None:
-            seen_lines: list[str] = []
+            seen_lines = list(self._log_poll_seen_lines)
             saw_log = False
             conn_err_logged = False
             url = f"http://{toon_ip}/rsrc/log"
@@ -4774,12 +4781,13 @@ class ToonRootGUI:
                     if resp.status_code == 200 and resp.text:
                         saw_log = True
                         lines = [ln for ln in resp.text.splitlines() if ln.strip()]
-                        if len(lines) < len(seen_lines):
+                        if len(lines) < len(seen_lines) or lines[: len(seen_lines)] != seen_lines:
                             seen_lines = []
                         new_lines = lines[len(seen_lines) :]
                         for ln in new_lines:
                             self._append_log(f"[TOON /rsrc/log] {ln}")
                         seen_lines = lines
+                        self._log_poll_seen_lines = lines
                         joined = resp.text
                         if "Finished fixing files" in joined or "### Reached End Of Job ###" in joined:
                             is_rooted = "Finished fixing files" in joined or "Your Toon is rooted" in joined

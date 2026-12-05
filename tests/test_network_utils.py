@@ -274,6 +274,11 @@ class NetworkUtilsTests(unittest.TestCase):
                 ensure_toon_ssh_config(hostnames=("bad host!",), ssh_dir=ssh_dir)
 
     def test_run_toon_ssh_probe_parses_proof_and_handles_failures(self):
+        from toon_root.network_utils import _build_toon_probe_script
+
+        self.assertLessEqual(len(_build_toon_probe_script(check_internet=False)), 900)
+        self.assertLessEqual(len(_build_toon_probe_script(check_internet=True)), 960)
+
         invalid = run_toon_ssh_probe("slecht-ip")
         self.assertFalse(invalid.ssh_reachable)
         self.assertIn("Ongeldig", invalid.error)

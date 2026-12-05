@@ -520,27 +520,26 @@ def probe_ssh_banner(toon_ip: str, port: int = 22, timeout: float = 3.0) -> tupl
 
 
 def _build_toon_probe_script(*, check_internet: bool = False) -> str:
+    # Dropbear 2014.66 wijst exec-commando's > 1024 bytes af (MAX_CMD_LEN), houd ruim onder 960 bytes.
     lines = [
-        "echo UID=$(id -u 2>/dev/null)",
-        "ARCH=$(grep -q nxt /etc/opkg/arch.conf 2>/dev/null && echo nxt || echo qb2)",
-        "echo ARCH=$ARCH",
-        "VER=$(opkg list-installed \"base-${ARCH}-*\" 2>/dev/null | sed -n 's/.* - \\([0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*\\).*/\\1/p' | head -n 1)",
-        "[ -z \"$VER\" ] && [ -f /HCBv2/etc/qmf_release.xml ] && VER=$(sed -n 's/.*<version>\\([0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*\\)<.*/\\1/p' /HCBv2/etc/qmf_release.xml | head -n 1)",
-        "echo VER=${VER:-unknown}",
-        "echo DROPBEAR=$(ps | grep '[d]ropbear' | head -n 1 | tr '\\t' ' ')",
-        "echo TSC_PROC=$(ps | grep '[t]sc' | head -n 1 | tr '\\t' ' ')",
-        "echo TSC_BIN=$([ -x /usr/bin/tsc ] && echo yes || echo no)",
-        "echo TOONSTORE=$([ -d /qmf/qml/apps/toonstore ] || [ -L /qmf/qml/apps/toonstore ] && echo yes || echo no)",
-        "echo ACTIVATED=$(grep -q '<activated> *1 *</activated>' /qmf/config/config_happ_scsync.xml 2>/dev/null && echo yes || echo no)",
-        "echo IPTABLES_22=$(grep -q -- '--dport 22 -j ACCEPT' /etc/default/iptables.conf 2>/dev/null && echo yes || echo no)",
-        "echo ROOT_FREE_KB=$(df -k / 2>/dev/null | tail -n 1 | awk '{print $4}')",
-        "echo DATA_FREE_KB=$(df -k /mnt/data 2>/dev/null | tail -n 1 | awk '{print $4}')",
+        "echo UID=$(id -u)",
+        "grep -q nxt /etc/opkg/arch.conf 2>/dev/null&&A=nxt||A=qb2;echo ARCH=$A",
+        "V=$(opkg list-installed \"base-$A-*\" 2>/dev/null|awk '/ - [0-9]/{split($3,a,\"-\");print a[1];exit}')",
+        "[ \"$V\" ]||V=$(awk -F'[<>]' '/<version>/{print $3;exit}' /HCBv2/etc/qmf_release.xml 2>/dev/null)",
+        "echo VER=${V:-unknown}",
+        "ps|awk '/[d]ropbear/&&!d{print \"DROPBEAR=\"$0;d=1}/[t]sc/&&!t{print \"TSC_PROC=\"$0;t=1}'",
+        "y(){ \"$@\">/dev/null 2>&1&&echo yes||echo no;}",
+        "echo TSC_BIN=$(y test -x /usr/bin/tsc)",
+        "echo TOONSTORE=$(y test -e /qmf/qml/apps/toonstore)",
+        "echo ACTIVATED=$(y grep -q '<activated> *1' /qmf/config/config_happ_scsync.xml)",
+        "echo IPTABLES_22=$(y grep -q 'dport 22 -j ACCEPT' /etc/default/iptables.conf)",
+        "df -Pk / /mnt/data 2>/dev/null|awk 'NR==2{r=$4}NR==3{d=$4}END{print \"ROOT_FREE_KB=\"r\"\\nDATA_FREE_KB=\"(d?d:r)}'",
     ]
     if check_internet:
         lines.append(
-            "curl -fNks --connect-timeout 4 --max-time 6 -I https://raw.githubusercontent.com/ToonSoftwareCollective/update-rooted/main/update-rooted.sh >/dev/null 2>&1 && echo INET=ok || echo INET=fail"
+            "curl -fNks -m6 -I https://raw.githubusercontent.com/ToonSoftwareCollective/update-rooted/main/update-rooted.sh>/dev/null&&echo INET=ok||echo INET=fail"
         )
-    return "; ".join(lines)
+    return ";".join(lines)
 
 
 def _safe_int(raw: str) -> int:
