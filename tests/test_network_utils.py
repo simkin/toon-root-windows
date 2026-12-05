@@ -330,6 +330,14 @@ class NetworkUtilsTests(unittest.TestCase):
         self.assertTrue(b_ok)
         self.assertEqual(b_txt, "SSH-2.0-dropbear_2014.66")
 
+        from toon_root.network_utils import _to_windows_short_path
+
+        with tempfile.TemporaryDirectory(prefix="space dir ") as sp_tmp:
+            sample = Path(sp_tmp) / "askpass.bat"
+            sample.write_text("@echo off\r\n", encoding="ascii")
+            short_p = _to_windows_short_path(sample)
+            self.assertTrue(Path(short_p).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

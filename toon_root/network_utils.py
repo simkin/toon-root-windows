@@ -549,6 +549,22 @@ def _safe_int(raw: str) -> int:
         return 0
 
 
+def _to_windows_short_path(path: Path) -> str:
+    """Converteer Windows-pad naar spatievrij 8.3-kort pad indien beschikbaar."""
+    raw = str(path)
+    if os.name != "nt":
+        return raw
+    try:
+        get_short = ctypes.windll.kernel32.GetShortPathNameW
+        buf = ctypes.create_unicode_buffer(max(260, len(raw) + 32))
+        rc = get_short(raw, buf, len(buf))
+        if 0 < rc < len(buf) and buf.value:
+            return buf.value
+    except Exception:
+        pass
+    return raw
+
+
 def run_toon_ssh_probe(
     toon_ip: str,
     *,
@@ -594,14 +610,16 @@ def run_toon_ssh_probe(
             if os.name == "nt":
                 askpass = Path(tmpdir) / "askpass.bat"
                 askpass.write_text("@echo off\r\necho toon\r\n", encoding="ascii")
+                askpass_env = _to_windows_short_path(askpass)
             else:
                 askpass = Path(tmpdir) / "askpass.sh"
                 askpass.write_text("#!/bin/sh\necho toon\n", encoding="utf-8")
                 os.chmod(askpass, 0o700)
+                askpass_env = str(askpass)
 
             env = dict(
                 os.environ,
-                SSH_ASKPASS=str(askpass),
+                SSH_ASKPASS=askpass_env,
                 SSH_ASKPASS_REQUIRE="force",
                 DISPLAY="dummy:0",
             )

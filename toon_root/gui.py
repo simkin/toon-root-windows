@@ -3438,6 +3438,19 @@ class ToonRootGUI:
         self.root.clipboard_append(cmd)
         self.set_status(f"SSH-commando gekopieerd (incl. legacy Dropbear opties): {cmd} (wachtwoord: toon)")
 
+    def _launch_windows_powershell_ssh(self, banner: str, ssh_invocation: str) -> None:
+        """Open een los voorgrond-PowerShell-venster (ook bij start vanuit CMD/WT/batch)."""
+        safe_banner = banner.replace("'", "''")
+        subprocess.Popen(
+            [
+                "powershell",
+                "-NoExit",
+                "-Command",
+                f"Write-Host '{safe_banner}' -ForegroundColor Cyan; {ssh_invocation}",
+            ],
+            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+        )
+
     def _open_ssh_terminal(self) -> None:
         if not self._detected_toon_ip:
             return
@@ -3450,14 +3463,9 @@ class ToonRootGUI:
             )
             return
         try:
-            subprocess.Popen(
-                [
-                    "powershell",
-                    "-NoExit",
-                    "-Command",
-                    f"Write-Host 'Verbinden met Toon op {ip} (wachtwoord: toon)' -ForegroundColor Cyan; "
-                    f"ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL {TOON_SSH_LEGACY_OPTS} root@{ip}",
-                ]
+            self._launch_windows_powershell_ssh(
+                f"Verbinden met Toon op {ip} (wachtwoord: toon)",
+                f"ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL {TOON_SSH_LEGACY_OPTS} root@{ip}",
             )
         except OSError as exc:
             messagebox.showerror("SSH fout", f"Kon PowerShell SSH-venster niet openen: {exc}")
@@ -3652,14 +3660,9 @@ class ToonRootGUI:
                 )
                 return
             try:
-                subprocess.Popen(
-                    [
-                        "powershell",
-                        "-NoExit",
-                        "-Command",
-                        f"Write-Host 'Toon firmware-update via SSH op {ip} (wachtwoord: toon)' -ForegroundColor Cyan; "
-                        f"ssh -t -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL {TOON_SSH_LEGACY_OPTS} root@{ip} \"{remote_cmd}\"",
-                    ]
+                self._launch_windows_powershell_ssh(
+                    f"Toon firmware-update via SSH op {ip} (wachtwoord: toon)",
+                    f"ssh -t -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL {TOON_SSH_LEGACY_OPTS} root@{ip} \"{remote_cmd}\"",
                 )
                 self._append_log(f"Firmware-update SSH gestart voor {ip} (mode={mode_var.get()}, pre-checks OK).")
                 dlg.destroy()
