@@ -1301,8 +1301,8 @@ class ToonRootGUI:
             ("dns", "[ ] 1. DNS-verzoek feed.hae.int ontvangen (wacht op Toon...)"),
             ("service_center", "[ ] 2. Service Center contact (:31080 token / Boxtalk)"),
             ("upgrade", "[ ] 3. GetUpgrade injectie verstuurd naar Toon"),
-            ("payload", "[ ] 4. Payload opgehaald door Toon"),
-            ("toon_log", "[ ] 5. Toon voortgang (/rsrc/log) & SSH gereed"),
+            ("payload", "[ ] 4. Bootstrap-script opgehaald door Toon"),
+            ("toon_log", "[ ] 5. Script-uitvoering (/rsrc/log) & live SSH/TSC-bewijs"),
         ]
         for key, text in live_items:
             lbl = tk.Label(
@@ -2330,14 +2330,22 @@ class ToonRootGUI:
         if lbl is not None:
             lbl.configure(bg=bg, fg=fg, highlightbackground=border)
 
-    def _set_live_check(self, key: str, done: bool, text: str) -> None:
+    def _set_live_check(
+        self,
+        key: str,
+        done: bool,
+        text: str,
+        *,
+        prefix: str | None = None,
+        fg: str | None = None,
+    ) -> None:
         lbl = self._live_checks.get(key)
         if lbl is None:
             return
-        prefix = "[OK]" if done else "[ ]"
-        color = "#15803d" if done else "#334155"
-        font = ("Segoe UI", 10, "bold") if done else ("Segoe UI", 10)
-        lbl.configure(text=f"{prefix} {text}", fg=color, font=font)
+        badge = prefix if prefix is not None else ("[OK]" if done else "[ ]")
+        color = fg if fg is not None else ("#15803d" if done else "#334155")
+        font = ("Segoe UI", 10, "bold") if (done or fg is not None) else ("Segoe UI", 10)
+        lbl.configure(text=f"{badge} {text}", fg=color, font=font)
 
     def _cancel_payload_watchdog(self) -> None:
         if self._payload_watchdog_id is not None:
@@ -2520,8 +2528,8 @@ class ToonRootGUI:
         self._set_live_check("dns", False, "1. DNS-verzoek feed.hae.int ontvangen (wacht op Toon...)")
         self._set_live_check("service_center", False, "2. Service Center contact (:31080 token / Boxtalk)")
         self._set_live_check("upgrade", False, "3. GetUpgrade injectie verstuurd naar Toon")
-        self._set_live_check("payload", False, "4. Payload opgehaald door Toon")
-        self._set_live_check("toon_log", False, "5. Toon voortgang (/rsrc/log) & SSH gereed")
+        self._set_live_check("payload", False, "4. Bootstrap-script opgehaald door Toon")
+        self._set_live_check("toon_log", False, "5. Script-uitvoering (/rsrc/log) & live SSH/TSC-bewijs")
         self.toon_ssh_var.set("Toon IP / SSH: wacht op Toon-contact...")
         self.btn_copy_ssh.configure(state="disabled")
         self.btn_open_ssh.configure(state="disabled")
@@ -3344,21 +3352,45 @@ class ToonRootGUI:
             if ok_root:
                 self._detected_toon_ip = proof.toon_ip
                 self._ensure_toon_ssh_config_safe(proof.toon_ip)
-                self._set_live_check(
-                    "toon_log",
-                    True,
-                    f"5. Root BEWEZEN op {proof.toon_ip}! (uid=0, {proof.arch or 'toon'} {proof.firmware or ''})".strip(),
-                )
-                self._set_step_state("payload", "done")
                 self.btn_copy_ssh.configure(state="normal")
                 self.btn_open_ssh.configure(state="normal")
                 self.toon_ssh_var.set(f"Toon IP: {proof.toon_ip}  |  SSH: ssh root@{proof.toon_ip}  (wachtwoord: toon)")
-                verdict_var.set(
-                    f"BEWEZEN: Toon ({proof.toon_ip}) is succesvol geroot (uid=0, {proof.arch or '?'} {proof.firmware or '?'})."
-                )
-                verdict_lbl.configure(bg="#dcfce7", fg="#166534", highlightbackground="#86efac")
-                self.set_status(f"Root bewezen op {proof.toon_ip} (uid=0, SSH werkt).")
+                gaps = self._collect_proof_gaps(proof)
+                if not gaps:
+                    self._set_live_check(
+                        "toon_log",
+                        True,
+                        f"5. Root BEWEZEN op {proof.toon_ip}! (uid=0, {proof.arch or 'toon'} {proof.firmware or ''})".strip(),
+                    )
+                    self._set_step_state("payload", "done")
+                    verdict_var.set(
+                        f"BEWEZEN: Toon ({proof.toon_ip}) is geroot en actief (uid=0, {proof.arch or '?'} {proof.firmware or '?'})."
+                    )
+                    verdict_lbl.configure(bg="#dcfce7", fg="#166534", highlightbackground="#86efac")
+                    self.set_status(f"Root bewezen op {proof.toon_ip} (uid=0, SSH + services werken).")
+                else:
+                    self._set_live_check(
+                        "toon_log",
+                        False,
+                        f"5. SSH (uid=0) werkt op {proof.toon_ip}, maar onderdelen ontbreken ({', '.join(gaps)})",
+                        prefix="[!]",
+                        fg="#92400e",
+                    )
+                    self._set_step_state("payload", "active")
+                    verdict_var.set(
+                        f"GEDEELTELIJK: SSH root (uid=0) werkt op {proof.toon_ip}, maar controleer: {', '.join(gaps)}."
+                    )
+                    verdict_lbl.configure(bg="#fef3c7", fg="#92400e", highlightbackground="#f59e0b")
+                    self.set_status(f"SSH werkt op {proof.toon_ip}, maar nog niet alle services zijn bevestigd.")
             else:
+                self._set_live_check(
+                    "toon_log",
+                    False,
+                    f"5. NIET bewezen op {proof.toon_ip}: SSH root-login mislukt",
+                    prefix="[X]",
+                    fg="#991b1b",
+                )
+                self._set_step_state("payload", "error")
                 verdict_var.set(f"NIET BEWEZEN: {proof.error or 'kon root-toegang via SSH niet bevestigen.'}")
                 verdict_lbl.configure(bg="#fee2e2", fg="#991b1b", highlightbackground="#fca5a5")
                 self.set_status(f"Root-test mislukt voor {proof.toon_ip}.")
@@ -4726,7 +4758,7 @@ class ToonRootGUI:
             elif event_name == "payload_delivered":
                 if self._stage_state["payload_done"]:
                     self._append_log(
-                        f"Payload opnieuw opgevraagd door Toon ({detail}), al afgerond in deze sessie — overgeslagen."
+                        f"Payload opnieuw opgevraagd door Toon ({detail}), al geverifieerd in deze sessie — overgeslagen."
                     )
                     return
                 self._stage_state["payload"] = True
@@ -4736,12 +4768,12 @@ class ToonRootGUI:
                 self._set_live_check(
                     "payload",
                     True,
-                    f"4. Payload opgehaald door Toon ({detail})!",
+                    f"4. Bootstrap-script opgehaald door Toon ({detail})",
                 )
-                self.toon_ssh_var.set(f"Toon IP: {detail}  |  SSH: ssh root@{detail}  (wachtwoord: toon)")
+                self.toon_ssh_var.set(f"Toon IP: {detail}  |  SSH na verificatie: ssh root@{detail} (wachtwoord: toon)")
                 self.btn_copy_ssh.configure(state="normal")
                 self.btn_open_ssh.configure(state="normal")
-                self._set_step_state("payload", "done")
+                self._set_step_state("payload", "active")
                 self._start_toon_log_polling(detail)
             elif event_name == "asset_delivered":
                 if not self._stage_state["payload_done"]:
@@ -4749,6 +4781,100 @@ class ToonRootGUI:
                 self.set_status(f"Toon haalt bestand op: {detail}")
 
         self._safe_ui(_update)
+
+    @staticmethod
+    def _collect_proof_gaps(proof: ToonRootProof) -> list[str]:
+        gaps: list[str] = []
+        if not proof.dropbear_running:
+            gaps.append("Dropbear niet actief")
+        if not proof.tsc_installed:
+            gaps.append("/usr/bin/tsc ontbreekt")
+        if not proof.activated_persisted:
+            gaps.append("activated=1 niet gevonden")
+        return gaps
+
+    def _apply_live_root_verification(
+        self,
+        toon_ip: str,
+        proof: ToonRootProof,
+        log_warns: list[str],
+        *,
+        timed_out: bool = False,
+        saw_log: bool = True,
+    ) -> None:
+        _, lines, _ = self._format_root_proof_report(proof)
+        for ln in lines:
+            self._append_log(f"[ROOT BEWIJS] {ln}")
+
+        if not proof.root_login_ok:
+            self._set_step_state("payload", "error")
+            self._set_live_check(
+                "toon_log",
+                False,
+                f"5. NIET bewezen op {toon_ip}: live SSH root-check mislukt ({proof.error or 'geen uid=0'})",
+                prefix="[X]",
+                fg="#991b1b",
+            )
+            reason = (
+                "polling van /rsrc/log liep na 180s uit en live SSH reageerde niet"
+                if timed_out
+                else f"live SSH root-login (uid=0) mislukt: {proof.error or 'onbekende fout'}"
+            )
+            warn_hint = f"\nLog-meldingen: {' | '.join(log_warns[:2])}" if log_warns else ""
+            log_hint = "" if saw_log else "\n(/rsrc/log was helemaal niet bereikbaar op poort 80.)"
+            self._show_live_alert(
+                f"NIET BEWEZEN op Toon ({toon_ip}): {reason}.{log_hint}{warn_hint}\n"
+                "De Toon is dus nog NIET aantoonbaar via SSH bereikbaar — bekijk Tab 4 (Live Logs) en probeer 'Test Root (Bewijs)'.",
+                level="err",
+            )
+            self.set_status(f"Root NIET bewezen op {toon_ip} — live SSH-verificatie mislukt.")
+            return
+
+        self._stage_state["payload_done"] = True
+        self._detected_toon_ip = proof.toon_ip
+        self._ensure_toon_ssh_config_safe(proof.toon_ip)
+        self.toon_ssh_var.set(f"Toon IP: {proof.toon_ip}  |  SSH: ssh root@{proof.toon_ip} (wachtwoord: toon)")
+        self.btn_copy_ssh.configure(state="normal")
+        self.btn_open_ssh.configure(state="normal")
+
+        gaps = self._collect_proof_gaps(proof)
+        fw_note = (
+            "\nOp 4.9.x recovery-firmware verschijnt het TSC-menu in Instellingen pas na 'Update Toon Firmware (SSH)' naar 5.x."
+            if proof.firmware.startswith("4.9.")
+            else ""
+        )
+        if gaps or log_warns:
+            issues = gaps + [w.strip() for w in log_warns[:2]]
+            self._set_step_state("payload", "active")
+            self._set_live_check(
+                "toon_log",
+                False,
+                f"5. SSH (uid=0) werkt op {proof.toon_ip}, maar waarschuwing(en): {'; '.join(issues)}",
+                prefix="[!]",
+                fg="#92400e",
+            )
+            self._show_live_alert(
+                f"LET OP op Toon ({proof.toon_ip}): live SSH als root (uid=0) werkt, maar niet alle checks waren schoon:\n- "
+                + "\n- ".join(issues)
+                + fw_note,
+                level="warn",
+            )
+            self.set_status(f"SSH werkt op {proof.toon_ip} (uid=0), maar controleer waarschuwingen in het rapport.")
+            return
+
+        self._set_step_state("payload", "done")
+        self._set_live_check(
+            "toon_log",
+            True,
+            f"5. Root BEWEZEN op {proof.toon_ip}! (uid=0, Dropbear + TSC + activated=1)",
+        )
+        self._show_live_alert(
+            f"BEWEZEN! Live SSH als root (uid=0), Dropbear en /usr/bin/tsc draaien op {proof.toon_ip} "
+            f"({proof.arch or '?'} {proof.firmware or '?'}). Je kunt nu op 'Stop Alles' klikken."
+            + fw_note,
+            level="info",
+        )
+        self.set_status(f"Root bewezen op {proof.toon_ip} (uid=0, SSH + TSC geverifieerd).")
 
     def _stop_toon_log_polling(self) -> None:
         if self._log_poll_stop is not None:
@@ -4790,29 +4916,49 @@ class ToonRootGUI:
                         self._log_poll_seen_lines = lines
                         joined = resp.text
                         if "Finished fixing files" in joined or "### Reached End Of Job ###" in joined:
-                            is_rooted = "Finished fixing files" in joined or "Your Toon is rooted" in joined
+                            is_rooted = (
+                                "Finished fixing files" in joined
+                                or "Local root script checks passed" in joined
+                                or "Your Toon is rooted" in joined
+                            )
                             is_diag = "Diagnose gestart" in joined
+                            warn_lines = [ln for ln in lines if "[WARN]" in ln or "[FAIL]" in ln]
 
-                            def _done_ui() -> None:
+                            if is_rooted:
+                                self._safe_ui(
+                                    lambda: (
+                                        self._set_live_check(
+                                            "toon_log",
+                                            False,
+                                            f"5. Root-script klaar op {toon_ip} — voer nu verplichte live SSH-check uit...",
+                                            prefix="[~]",
+                                            fg="#1e40af",
+                                        ),
+                                        self.set_status(
+                                            f"Script afgerond op {toon_ip} — live SSH-bewijs (uid=0) controleren..."
+                                        ),
+                                    )
+                                )
+                                if stop_evt.wait(1.0) or self._is_closing:
+                                    return
+                                proof = run_toon_ssh_probe(toon_ip, check_internet=False, timeout=10.0)
+                                if stop_evt.is_set() or self._is_closing:
+                                    return
+                                self._safe_ui(
+                                    lambda p=proof, w=warn_lines: self._apply_live_root_verification(
+                                        toon_ip,
+                                        p,
+                                        w,
+                                        timed_out=False,
+                                        saw_log=True,
+                                    )
+                                )
+                                return
+
+                            def _done_nonroot_ui() -> None:
                                 self._stage_state["payload_done"] = True
                                 self._set_step_state("payload", "done")
-                                if is_rooted:
-                                    self._ensure_toon_ssh_config_safe(toon_ip)
-                                    self._set_live_check(
-                                        "toon_log",
-                                        True,
-                                        f"5. Toon afgerond! SSH: ssh root@{toon_ip} (wachtwoord: toon)",
-                                    )
-                                    self._show_live_alert(
-                                        f"Klaar! Je Toon ({toon_ip}) is succesvol geroot. "
-                                        "Je kunt nu verbinden via 'Open SSH' (root / toon) en daarna op 'Stop Alles' klikken.\n"
-                                        "Op 4.9.x recovery-firmware verschijnt het extra TSC-menu in Instellingen pas na updaten naar >=4.16/5.x (ToonStore + SSH werken wel direct).",
-                                        level="info",
-                                    )
-                                    self.set_status(
-                                        f"Toon root-script afgerond! Verbind via ssh root@{toon_ip} (wachtwoord: toon)."
-                                    )
-                                elif is_diag:
+                                if is_diag:
                                     self._set_live_check(
                                         "toon_log",
                                         True,
@@ -4827,18 +4973,18 @@ class ToonRootGUI:
                                     self._set_live_check(
                                         "toon_log",
                                         True,
-                                        f"5. Test-payload geslaagd op {toon_ip}! Kies nu Root-payload",
+                                        f"5. Test-payload uitgevoerd op {toon_ip} — kies nu Root-payload",
                                     )
                                     self._show_live_alert(
-                                        f"Test-payload geslaagd op Toon ({toon_ip})! De injectie werkt.\n"
+                                        f"Test-payload uitgevoerd op Toon ({toon_ip}).\n"
                                         "Klik nu hieronder op 'Root-payload (Toon 1 & 2, zelfvoorzienend)' en ga op Toon opnieuw naar Instellingen -> Software om echt te rooten.",
                                         level="info",
                                     )
                                     self.set_status(
-                                        f"Test-payload geslaagd ({toon_ip}) — klik nu op 'Root-payload' en herhaal Instellingen -> Software."
+                                        f"Test-payload afgerond ({toon_ip}) — kies nu 'Root-payload' en herhaal Instellingen -> Software."
                                     )
 
-                            self._safe_ui(_done_ui)
+                            self._safe_ui(_done_nonroot_ui)
                             return
 
                         phase_text = ""
@@ -4859,40 +5005,22 @@ class ToonRootGUI:
                 stop_evt.wait(1.5)
 
             if not stop_evt.is_set() and not self._is_closing:
-                if saw_log:
-                    self._append_log(
-                        f"Polling van {url} gestopt zonder eindmarkering (Toon is mogelijk al herstart). Controleer met 'Open SSH' op {toon_ip}."
+                warn_lines = [ln for ln in seen_lines if "[WARN]" in ln or "[FAIL]" in ln]
+                self._append_log(
+                    f"[LET OP] {url} bereikte binnen 180s geen eindmarkering — voer live SSH-controle uit op {toon_ip}..."
+                )
+                proof = run_toon_ssh_probe(toon_ip, check_internet=False, timeout=8.0)
+                if stop_evt.is_set() or self._is_closing:
+                    return
+                self._safe_ui(
+                    lambda p=proof, w=warn_lines, sl=saw_log: self._apply_live_root_verification(
+                        toon_ip,
+                        p,
+                        w,
+                        timed_out=True,
+                        saw_log=sl,
                     )
-                else:
-                    self._append_log(
-                        f"[LET OP] {url} bleef 180s onbereikbaar (geen /rsrc/log gezien). "
-                        "Controleer Tab 4 (Live Logs) of toon_apply_root.sh is opgehaald en test 'Open SSH'."
-                    )
-
-                def _timeout_poll_ui() -> None:
-                    if saw_log:
-                        self._stage_state["payload_done"] = True
-                        self._set_step_state("payload", "done")
-                        self._show_live_alert(
-                            f"Toon ({toon_ip}) is vermoedelijk al herstart na uitvoeren van het script. "
-                            "Klik op 'Open SSH' hieronder om te controleren of SSH (wachtwoord: toon) werkt.",
-                            level="info",
-                        )
-                        self.set_status(
-                            f"Geen verdere log-updates op {toon_ip} — Toon is mogelijk al herstart; probeer SSH (root / toon)."
-                        )
-                    else:
-                        self._set_step_state("payload", "active")
-                        self._show_live_alert(
-                            f"Toon ({toon_ip}) haalde het script op, maar /rsrc/log op poort 80 werd niet bereikbaar.\n"
-                            "Test met 'Open SSH' (root / toon) of hij wel geroot is, of bekijk Tab 4 (Live Logs) of toon_apply_root.sh en dropbear zijn gedownload.",
-                            level="warn",
-                        )
-                        self.set_status(
-                            f"Geen /rsrc/log reactie van {toon_ip} — controleer Tab 4 Live Logs of probeer 'Open SSH'."
-                        )
-
-                self._safe_ui(_timeout_poll_ui)
+                )
 
         thr = threading.Thread(target=_poll, name="ToonLogPoller", daemon=True)
         self._log_poll_thread = thr

@@ -124,7 +124,8 @@ install_dropbear_and_password() {
         sed -i "s#^root:[^:]*:#root:${ROOT_PASS_HASH}:#" "$TARGET_AUTH"
         if ! grep -q "^root:${ROOT_PASS_HASH}:" "$TARGET_AUTH" 2>/dev/null || [ ! -s "$TARGET_AUTH" ]; then
             [ -s "$AUTH_BAK" ] && cp "$AUTH_BAK" "$TARGET_AUTH"
-            log_msg "[WARN] Restored backup of ${TARGET_AUTH} after unexpected edit failure"
+            ROOT_ERRORS=$((ROOT_ERRORS + 1))
+            log_msg "[FAIL] Restored backup of ${TARGET_AUTH} after unexpected edit failure"
         fi
     fi
 
@@ -153,7 +154,12 @@ install_dropbear_and_password() {
     else
         log_msg "[WARN] dropbear process not detected after init.d start; attempting direct launch"
         [ -x /usr/sbin/dropbear ] && /usr/sbin/dropbear -r /etc/dropbear/dropbear_rsa_host_key >> "$LOG_FILE" 2>&1 || true
-        ps | grep -q '[d]ropbear' && log_msg "SSH (dropbear) started directly — login: root / password: toon" || log_msg "[WARN] dropbear could not be started"
+        if ps | grep -q '[d]ropbear'; then
+            log_msg "SSH (dropbear) started directly — login: root / password: toon"
+        else
+            ROOT_ERRORS=$((ROOT_ERRORS + 1))
+            log_msg "[FAIL] dropbear could not be started"
+        fi
     fi
 }
 
@@ -427,12 +433,14 @@ install_tsc_helper() {
             log_msg "Installed rewritten /usr/bin/tsc helper daemon"
         else
             rm -f /usr/bin/tsc.new
-            log_msg "[WARN] Could not validate or install /usr/bin/tsc helper"
+            ROOT_ERRORS=$((ROOT_ERRORS + 1))
+            log_msg "[FAIL] Could not validate or install /usr/bin/tsc helper"
         fi
     fi
 }
 
 # --- Main ---
+ROOT_ERRORS=0
 ROOT_LOCK="/tmp/toon_root_running.lock"
 ROOT_DONE="/tmp/toon_root_done"
 if [ -f "$ROOT_DONE" ]; then
@@ -457,9 +465,14 @@ install_ui_mods_and_toonstore
 install_extra_ui_app
 install_tsc_helper
 
-log_msg "Your Toon is rooted, username: root ; password: toon"
 trigger_extra_ui_switch
-touch "$ROOT_DONE" 2>/dev/null || true
+if [ "$ROOT_ERRORS" -eq 0 ] && ps | grep -q '[d]ropbear' && [ -x /usr/bin/tsc ]; then
+    log_msg "Local root script checks passed (Dropbear active, /usr/bin/tsc installed); awaiting live SSH proof"
+    touch "$ROOT_DONE" 2>/dev/null || true
+else
+    ROOT_ERRORS=$((ROOT_ERRORS + 1))
+    log_msg "[WARN] Root script finished with ${ROOT_ERRORS} error(s) — verify SSH & /usr/bin/tsc manually!"
+fi
 log_msg "Finished fixing files!"
 log_msg "### Reached End Of Job ###"
 sync

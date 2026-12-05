@@ -555,6 +555,51 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     root.update()
                     self.assertTrue(gui._live_checks["dns"].cget("text").startswith("[OK]"))
                     self.assertEqual(gui.live_alert_var.get(), "")
+                    gui.toon_runtime = None
+
+                    # Strenge eindverificatie: bootstrapper maakt stap niet 'done', alleen bewezen SSH+TSC zet stap groen
+                    with patch.object(gui, "_start_toon_log_polling"):
+                        gui._on_runtime_event("payload_delivered", "192.168.99.77")
+                        root.update()
+                    self.assertEqual(gui._step_badges["payload"].cget("bg"), "#fef3c7")
+
+                    bad_ssh = ToonRootProof(
+                        toon_ip="192.168.99.77",
+                        ssh_reachable=True,
+                        ssh_banner="SSH-2.0-dropbear_2014.66",
+                        root_login_ok=False,
+                        error="exec request failed on channel 0",
+                    )
+                    gui._apply_live_root_verification("192.168.99.77", bad_ssh, [])
+                    self.assertFalse(gui._stage_state["payload_done"])
+                    self.assertIn("NIET bewezen", gui._live_checks["toon_log"].cget("text"))
+                    self.assertEqual(gui._step_badges["payload"].cget("bg"), "#fee2e2")
+
+                    partial_proof = ToonRootProof(
+                        toon_ip="192.168.99.77",
+                        ssh_reachable=True,
+                        ssh_banner="SSH-2.0-dropbear_2014.66",
+                        root_login_ok=True,
+                        uid="0",
+                        arch="nxt",
+                        firmware="4.9.124",
+                        dropbear_running=True,
+                        tsc_installed=False,
+                        activated_persisted=True,
+                    )
+                    gui._apply_live_root_verification("192.168.99.77", partial_proof, [])
+                    self.assertTrue(gui._live_checks["toon_log"].cget("text").startswith("[!]"))
+                    self.assertIn("/usr/bin/tsc ontbreekt", gui.live_alert_var.get())
+                    self.assertEqual(gui._step_badges["payload"].cget("bg"), "#fef3c7")
+
+                    gui._apply_live_root_verification("192.168.99.77", good_proof, ["[WARN] test warning"])
+                    self.assertTrue(gui._live_checks["toon_log"].cget("text").startswith("[!]"))
+                    self.assertEqual(gui._step_badges["payload"].cget("bg"), "#fef3c7")
+
+                    gui._apply_live_root_verification("192.168.99.55", good_proof, [])
+                    self.assertTrue(gui._live_checks["toon_log"].cget("text").startswith("[OK]"))
+                    self.assertIn("Root BEWEZEN", gui._live_checks["toon_log"].cget("text"))
+                    self.assertEqual(gui._step_badges["payload"].cget("bg"), "#dcfce7")
 
                     gui.toon_runtime = None
                 finally:
