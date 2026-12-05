@@ -338,6 +338,17 @@ class NetworkUtilsTests(unittest.TestCase):
             short_p = _to_windows_short_path(sample)
             self.assertTrue(Path(short_p).exists())
 
+        from toon_root.network_utils import resolve_ssh_executable
+
+        with patch("toon_root.network_utils.shutil.which", return_value=None), patch(
+            "toon_root.network_utils.os.name", "posix"
+        ):
+            self.assertIsNone(resolve_ssh_executable())
+            with patch("toon_root.network_utils.probe_ssh_banner", return_value=(True, "SSH-2.0-dropbear_2014.66")):
+                no_ssh = run_toon_ssh_probe("192.168.8.171")
+            self.assertTrue(no_ssh.ssh_reachable)
+            self.assertIn("OpenSSH", no_ssh.error)
+
 
 if __name__ == "__main__":
     unittest.main()

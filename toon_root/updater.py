@@ -280,8 +280,8 @@ def perform_app_upgrade(
     expected_tag: str = "",
     timeout: float = 20.0,
 ) -> tuple[bool, str]:
-    """Voer een veilige in-place upgrade uit (via Git of GitHub release-ZIP)."""
+    """Voer een veilige in-place upgrade uit (via Git indien aanwezig, anders standalone release-ZIP)."""
     root_path = Path(app_root).resolve()
-    if (root_path / ".git").exists():
+    if (root_path / ".git").exists() and shutil.which("git"):
         return _git_upgrade(root_path, expected_tag)
     return _zip_upgrade(root_path, zip_url, expected_tag, timeout=timeout)

@@ -606,6 +606,27 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     self.assertIn("Root BEWEZEN", gui._live_checks["toon_log"].cget("text"))
                     self.assertEqual(gui._step_badges["payload"].cget("bg"), "#dcfce7")
 
+                    # -f (alleen bestanden herstellen) wordt geblokkeerd op <4.16 (bijv. 4.9.124) maar toegestaan op 6.3.30
+                    can_upg_49, _, _ = gui._format_root_proof_report(good_proof, update_mode="upgrade")
+                    self.assertTrue(can_upg_49)
+                    can_fix_49, lines_fix_49, blockers_fix_49 = gui._format_root_proof_report(
+                        good_proof, update_mode="fix"
+                    )
+                    self.assertFalse(can_fix_49)
+                    self.assertTrue(any("4.9.124" in b and "qmf_tenant.xml" in b for b in blockers_fix_49))
+                    self.assertTrue(any("5.49.19" in ln for ln in lines_fix_49))
+
+                    proof_63 = ToonRootProof(
+                        toon_ip="192.168.99.55",
+                        ssh_reachable=True,
+                        root_login_ok=True,
+                        uid="0",
+                        arch="nxt",
+                        firmware="6.3.30",
+                    )
+                    can_fix_63, _, blockers_fix_63 = gui._format_root_proof_report(proof_63, update_mode="fix")
+                    self.assertTrue(can_fix_63, blockers_fix_63)
+
                     gui.toon_runtime = None
                 finally:
                     gui._on_close()

@@ -99,8 +99,26 @@ class UpdaterTests(unittest.TestCase):
             self.assertEqual((root_dir / "toon_root_windows.py").read_text(encoding="utf-8"), "# new")
             self.assertIn("1.0.5", (root_dir / "toon_root" / "__init__.py").read_text(encoding="utf-8"))
 
-            # Git-installatie met lokale wijzigingen wordt geweigerd (niet overschrijven)
+            # Git-map zonder 'git' in PATH valt schoon terug op standalone ZIP-upgrade
             (root_dir / ".git").mkdir()
+            zip_fb_buf = io.BytesIO()
+            with zipfile.ZipFile(zip_fb_buf, "w") as zf:
+                zf.writestr(f"{prefix}/toon_root_windows.py", "# standalone-zip")
+                zf.writestr(f"{prefix}/toon_root/__init__.py", '__version__ = "1.0.6"\n')
+            zip_fb_resp = MagicMock(content=zip_fb_buf.getvalue())
+            zip_fb_resp.raise_for_status = lambda: None
+            with patch("toon_root.updater.shutil.which", return_value=None), patch(
+                "toon_root.updater.requests.get", return_value=zip_fb_resp
+            ):
+                fb_ok, fb_msg = perform_app_upgrade(
+                    root_dir,
+                    "https://api.github.com/repos/simkin/toon-root-windows/zipball/v1.0.6",
+                    expected_tag="1.0.6",
+                )
+            self.assertTrue(fb_ok, fb_msg)
+            self.assertEqual((root_dir / "toon_root_windows.py").read_text(encoding="utf-8"), "# standalone-zip")
+
+            # Git-installatie met 'git' én lokale wijzigingen wordt geweigerd (niet overschrijven)
             dirty_proc = MagicMock(returncode=0, stdout=" M toon_root/gui.py\n", stderr="")
             with patch("toon_root.updater.shutil.which", return_value="git"), patch(
                 "toon_root.updater.subprocess.run", return_value=dirty_proc

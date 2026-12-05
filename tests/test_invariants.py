@@ -11,7 +11,11 @@ import sys
 import tarfile
 import unittest
 
-from toon_root.gui import UPDATE_ROOTED_URL, build_root_payload
+from toon_root.gui import (
+    UPDATE_ROOTED_URL,
+    build_firmware_update_remote_cmd,
+    build_root_payload,
+)
 from toon_root.http_servers import ASSETS_DIR, BUNDLED_ASSETS, ToonRootRuntime
 from toon_root.network_utils import (
     TOON_SSH_LEGACY_OPTS,
@@ -39,12 +43,19 @@ class ContractAndBoundaryInvariantTests(unittest.TestCase):
         probe_inet = _build_toon_probe_script(check_internet=True)
         self.assertLessEqual(len(probe_basic), 900)
         self.assertLessEqual(len(probe_inet), 960)
-        for flag in ("", " -f"):
-            fw_cmd = (
-                f"curl -fNks {UPDATE_ROOTED_URL} -o /root/update-rooted.sh "
-                f"&& chmod +x /root/update-rooted.sh && sh /root/update-rooted.sh{flag}"
-            )
-            self.assertLessEqual(len(fw_cmd), 300)
+        for mode in ("upgrade", "fix"):
+            fw_cmd = build_firmware_update_remote_cmd(mode)
+            self.assertLessEqual(len(fw_cmd), 900)
+            self.assertNotIn("$", fw_cmd)
+            self.assertNotIn("%", fw_cmd)
+            self.assertNotIn('"', fw_cmd)
+            self.assertNotIn("`", fw_cmd)
+            self.assertIn("PATH=/usr/local/sbin:/usr/sbin:/sbin", fw_cmd)
+            self.assertIn("route -n", fw_cmd)
+            if mode == "fix":
+                self.assertTrue(fw_cmd.endswith("update-rooted.sh -f"))
+            else:
+                self.assertTrue(fw_cmd.endswith("update-rooted.sh"))
 
     def test_shell_scripts_and_rendered_payloads_have_lf_only_and_no_bashisms(self):
         bashism_patterns = (
@@ -109,16 +120,22 @@ class ContractAndBoundaryInvariantTests(unittest.TestCase):
         )[0]
         self.assertNotIn('self._set_step_state("payload", "done")', payload_branch)
 
-        tree_net = ast.parse(net_src)
-        for node in ast.walk(tree_net):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                if (
-                    isinstance(node.func.value, ast.Name)
-                    and node.func.value.id == "subprocess"
-                    and node.func.attr == "run"
-                ):
-                    kw_names = {kw.arg for kw in node.keywords if kw.arg}
-                    self.assertIn("timeout", kw_names, "Elke subprocess.run moet een timeout hebben")
+        upd_src = (REPO_ROOT / "toon_root" / "updater.py").read_text(encoding="utf-8")
+        for mod_name, src_text in (("gui.py", gui_src), ("network_utils.py", net_src), ("updater.py", upd_src)):
+            tree = ast.parse(src_text)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    if (
+                        isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "subprocess"
+                        and node.func.attr == "run"
+                    ):
+                        kw_names = {kw.arg for kw in node.keywords if kw.arg}
+                        self.assertIn(
+                            "timeout",
+                            kw_names,
+                            f"Elke subprocess.run moet een timeout hebben ({mod_name})",
+                        )
 
         self.assertIn("HostKeyAlgorithms=+ssh-rsa", TOON_SSH_LEGACY_OPTS)
         self.assertNotIn("PubkeyAcceptedAlgorithms", TOON_SSH_LEGACY_OPTS)
@@ -160,10 +177,7 @@ class ContractAndBoundaryInvariantTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell & 8.3 short-path contracttests")
     def test_windows_powershell_ssh_quoting_and_short_path_with_spaces(self):
-        remote_cmd = (
-            f"curl -fNks {UPDATE_ROOTED_URL} -o /root/update-rooted.sh "
-            f"&& chmod +x /root/update-rooted.sh && sh /root/update-rooted.sh"
-        )
+        remote_cmd = build_firmware_update_remote_cmd("upgrade")
         q = chr(34)
         py_exe = _to_windows_short_path(Path(sys.executable))
         ps_cmd = (

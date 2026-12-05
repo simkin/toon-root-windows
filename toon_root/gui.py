@@ -52,6 +52,7 @@ from toon_root.network_utils import (
     parse_port,
     resolve_bind_ip,
     resolve_dns_bind_ip,
+    resolve_ssh_executable,
     run_toon_ssh_probe,
     suggest_static_ip_in_subnet,
     validate_subnet_cidr,
@@ -62,6 +63,7 @@ from toon_root.updater import (
     RELEASES_PAGE_URL,
     UpdateCheckResult,
     check_for_app_update,
+    parse_version_tuple,
     perform_app_upgrade,
 )
 from toon_root.unifi_client import (
@@ -73,6 +75,27 @@ from toon_root.unifi_client import (
 
 MAX_LOG_LINES = 2000
 UPDATE_ROOTED_URL = "https://raw.githubusercontent.com/ToonSoftwareCollective/update-rooted/main/update-rooted.sh"
+
+
+def build_firmware_update_remote_cmd(mode: str = "upgrade") -> str:
+    """Bouw het remote SSH-commando voor update-rooted.sh met PATH- & ip-compatibiliteit."""
+    flag = " -f" if mode == "fix" else ""
+    # Dropbear non-login exec mist /sbin:/usr/sbin; 4.9.x mist soms 'ip' (gebruik busybox ip of route -n fallback).
+    # Geen letterlijke $, % of " gebruiken zodat "..." werkt in PowerShell 5/7, Windows CMD, Bash en Zsh.
+    return (
+        "[ -f /etc/profile ]&&. /etc/profile >/dev/null 2>&1;"
+        "export PATH=/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin;"
+        "if ! type ip >/dev/null 2>&1;then "
+        "mkdir -p /tmp/tb;"
+        "if busybox ip route >/dev/null 2>&1;then "
+        "printf '#!/bin/sh\\nexec busybox ip \\042\\044@\\042\\n';"
+        "else "
+        "printf '#!/bin/sh\\ncase \\0441 in r*|\\042\\042)route -n|awk \\047NR>2{if(\\0442!=\\0420.0.0.0\\042&&\\0442!=\\042*\\042)print \\0441,\\042via\\042,\\0442,\\042dev\\042,\\044NF;else print \\0441,\\042dev\\042,\\044NF}\\047;;esac\\n';"
+        "fi>/tmp/tb/ip&&chmod +x /tmp/tb/ip&&export PATH=/tmp/tb:/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin;"
+        "fi;"
+        f"curl -fNks {UPDATE_ROOTED_URL} -o /root/update-rooted.sh"
+        f"&&chmod +x /root/update-rooted.sh&&sh /root/update-rooted.sh{flag}"
+    )
 
 DEFAULT_TEST_PAYLOAD = (
     "#!/bin/sh\n"
@@ -1870,6 +1893,7 @@ class ToonRootGUI:
                     ],
                     capture_output=True,
                     text=True,
+                    timeout=60.0,
                     check=False,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
@@ -2086,20 +2110,32 @@ class ToonRootGUI:
                 return _finish(False)
 
             def _run_uac_wait() -> None:
-                proc_uac = subprocess.run(
-                    [
-                        "powershell",
-                        "-NoProfile",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-Command",
-                        f"Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command','{netsh_cmds.replace(chr(39), chr(39)*2)}'",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
+                try:
+                    proc_uac = subprocess.run(
+                        [
+                            "powershell",
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-Command",
+                            f"Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command','{netsh_cmds.replace(chr(39), chr(39)*2)}'",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=60.0,
+                        check=False,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    def _on_uac_err(err: Exception = exc) -> None:
+                        self._append_log(f"Administrator-UAC voor firewall mislukt of verlopen: {err}")
+                        self.set_status("Firewall-regels niet gewijzigd (UAC-fout).")
+                        if on_complete is not None:
+                            on_complete(False)
+
+                    self._safe_ui(_on_uac_err)
+                    return
+
                 fw_ok_after, fw_issues_after = check_windows_firewall_rules(pl_port)
 
                 def _after_uac() -> None:
@@ -3218,6 +3254,7 @@ class ToonRootGUI:
         *,
         require_internet: bool = False,
         servers_running: bool = False,
+        update_mode: str = "upgrade",
     ) -> tuple[bool, list[str], list[str]]:
         """Bouw leesbare bewijsregels en pre-update blockers op basis van ToonRootProof."""
         lines: list[str] = []
@@ -3273,10 +3310,20 @@ class ToonRootGUI:
                     lines.append(msg)
                     blockers.append(msg)
 
-            if proof.firmware.startswith("4.9."):
-                lines.append(
-                    "[INFO] Let op bij 4.9.x recovery-firmware: het extra TSC-tabblad in Instellingen verschijnt pas na een firmware-update naar >=4.16 / 5.x."
-                )
+            fw_ver = parse_version_tuple(proof.firmware)
+            if fw_ver and fw_ver < (4, 16):
+                if update_mode == "fix":
+                    msg = (
+                        f"[FOUT] Optie '-f' is niet geschikt voor herstelfirmware {proof.firmware} (< 4.16): "
+                        "update-rooted.sh verwacht 5.x/6.x-bestanden (/HCBv2/etc/qmf_tenant.xml, TenantSettings.json) en voert zelf geen firmware-upgrade uit. "
+                        "Kies eerst 'Interactieve firmware-upgrade' naar bijv. 5.49.19 of 6.3.30."
+                    )
+                    lines.append(msg)
+                    blockers.append(msg)
+                else:
+                    lines.append(
+                        f"[INFO] Let op bij {proof.firmware} recovery-firmware: het extra TSC-tabblad in Instellingen verschijnt pas na een firmware-update naar >=4.16 / 5.x / 6.x."
+                    )
 
             if require_internet:
                 if servers_running:
@@ -3467,16 +3514,25 @@ class ToonRootGUI:
             return
         ip = self._detected_toon_ip
         self._ensure_toon_ssh_config_safe(ip)
+        ssh_exe = resolve_ssh_executable()
+        if not ssh_exe:
+            messagebox.showerror(
+                "SSH-client ontbreekt",
+                "Geen SSH-client ('ssh') gevonden in PATH of Windows System32\\OpenSSH.\n\n"
+                "Schakel 'OpenSSH Client' in via Windows Instellingen -> Apps -> Optionele onderdelen.",
+            )
+            return
         if os.name != "nt":
             messagebox.showinfo(
                 "SSH",
                 f"Verbind handmatig via:\nssh {TOON_SSH_LEGACY_OPTS} root@{ip}\n(wachtwoord: toon)",
             )
             return
+        safe_ssh = ssh_exe.replace("'", "''")
         try:
             self._launch_windows_powershell_ssh(
                 f"Verbinden met Toon op {ip} (wachtwoord: toon)",
-                f"ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL {TOON_SSH_LEGACY_OPTS} root@{ip}",
+                f"& '{safe_ssh}' -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL {TOON_SSH_LEGACY_OPTS} root@{ip}",
             )
         except OSError as exc:
             messagebox.showerror("SSH fout", f"Kon PowerShell SSH-venster niet openen: {exc}")
@@ -3503,7 +3559,9 @@ class ToonRootGUI:
             "• Zet Toon op normaal internet/Wi-Fi (bijv. thuis-Wi-Fi) en vul Toon's huidige IP in "
             "(zie Toon: Instellingen -> Internet). Update je via travelrouter? Herstel eerst DHCP DNS naar automatisch + WAN aan.\n"
             "• PowerShell-instructie voor update-rooted.sh: kies bijv. 5.49.19 of 6.3.30, antwoord exact 'yes' (geen 'y'/'ja') "
-            "op alle 3 vragen (download, upgrade én fixes!) en geef pas daarna 'reboot' (stroom NIET loshalen!)."
+            "op alle 3 vragen (download, upgrade én fixes!) en geef pas daarna 'reboot' (stroom NIET loshalen!). "
+            "Vraagt hij na een eerdere afbreking om 'resume (yes) or restart (no)'? Kies 'no' voor een schone start. "
+            "(PATH + ip/route-fallback voor Toon 4.9.124 OpenVPN worden automatisch ingesteld.)"
         )
         ttk.Label(wrap, text=info_txt, justify="left", wraplength=700, foreground="#1e293b").pack(
             anchor="w", pady=(0, 8)
@@ -3522,13 +3580,13 @@ class ToonRootGUI:
         mode_var = tk.StringVar(value="upgrade")
         ttk.Radiobutton(
             wrap,
-            text="Interactieve firmware-upgrade naar nieuwere/5.x versie (aanbevolen: sh /root/update-rooted.sh)",
+            text="Interactieve firmware-upgrade naar nieuwere/5.x/6.x versie (aanbevolen: sh /root/update-rooted.sh)",
             value="upgrade",
             variable=mode_var,
         ).pack(anchor="w", pady=2)
         ttk.Radiobutton(
             wrap,
-            text="Alleen lokale root/TSC-bestanden herstellen zonder firmware-upgrade (sh /root/update-rooted.sh -f)",
+            text="Alleen ná firmware-upgrade (5.x/6.x): lokale root/TSC-bestanden herstellen (-f, niet voor 4.9.x)",
             value="fix",
             variable=mode_var,
         ).pack(anchor="w", pady=(2, 8))
@@ -3565,11 +3623,7 @@ class ToonRootGUI:
         verified_state: dict[str, object] = {"ok": False, "ip": "", "mode": ""}
 
         def _build_remote_cmd() -> str:
-            flag = " -f" if mode_var.get() == "fix" else ""
-            return (
-                f"curl -fNks {UPDATE_ROOTED_URL} -o /root/update-rooted.sh "
-                f"&& chmod +x /root/update-rooted.sh && sh /root/update-rooted.sh{flag}"
-            )
+            return build_firmware_update_remote_cmd(mode_var.get())
 
         def _update_stop_btn_state() -> None:
             running = bool(
@@ -3618,6 +3672,7 @@ class ToonRootGUI:
                     proof,
                     require_internet=require_inet,
                     servers_running=servers_running,
+                    update_mode=mode_var.get(),
                 )
                 pre_box.configure(state="normal")
                 pre_box.delete("1.0", "end")
@@ -3670,10 +3725,19 @@ class ToonRootGUI:
                     parent=dlg,
                 )
                 return
+            ssh_exe = resolve_ssh_executable()
+            if not ssh_exe:
+                messagebox.showerror(
+                    "SSH-client ontbreekt",
+                    "Geen SSH-client ('ssh') gevonden in PATH of Windows System32\\OpenSSH.",
+                    parent=dlg,
+                )
+                return
+            safe_ssh = ssh_exe.replace("'", "''")
             try:
                 self._launch_windows_powershell_ssh(
                     f"Toon firmware-update via SSH op {ip} (wachtwoord: toon)",
-                    f"ssh -t -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL {TOON_SSH_LEGACY_OPTS} root@{ip} \"{remote_cmd}\"",
+                    f"& '{safe_ssh}' -t -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL {TOON_SSH_LEGACY_OPTS} root@{ip} \"{remote_cmd}\"",
                 )
                 self._append_log(f"Firmware-update SSH gestart voor {ip} (mode={mode_var.get()}, pre-checks OK).")
                 dlg.destroy()

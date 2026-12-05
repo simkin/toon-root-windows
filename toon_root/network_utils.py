@@ -8,6 +8,7 @@ import ipaddress
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -504,6 +505,20 @@ class ToonRootProof:
     error: str = ""
 
 
+def resolve_ssh_executable() -> str | None:
+    """Zoek een bruikbare SSH-client op PATH of in standaard Windows OpenSSH-mappen."""
+    found = shutil.which("ssh")
+    if found:
+        return found
+    if os.name == "nt":
+        sys_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+        for sub in ("System32", "Sysnative"):
+            candidate = sys_root / sub / "OpenSSH" / "ssh.exe"
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
 def probe_ssh_banner(toon_ip: str, port: int = 22, timeout: float = 3.0) -> tuple[bool, str]:
     """Controleer of TCP-poort 22 openstaat op Toon en lees de SSH-banner."""
     ip = (toon_ip or "").strip()
@@ -587,10 +602,22 @@ def run_toon_ssh_probe(
             error=f"Poort 22 (SSH) op {ip} niet bereikbaar: {banner}",
         )
 
+    ssh_exe = resolve_ssh_executable()
+    if not ssh_exe:
+        return ToonRootProof(
+            toon_ip=ip,
+            ssh_reachable=True,
+            ssh_banner=banner,
+            error=(
+                "Geen SSH-client ('ssh') gevonden in PATH of Windows System32\\OpenSSH. "
+                "Schakel 'OpenSSH Client' in via Windows Instellingen -> Apps -> Optionele onderdelen."
+            ),
+        )
+
     remote_script = _build_toon_probe_script(check_internet=check_internet)
     null_known_hosts = "NUL" if os.name == "nt" else "/dev/null"
     ssh_cmd = [
-        "ssh",
+        ssh_exe,
         "-o",
         "StrictHostKeyChecking=no",
         "-o",

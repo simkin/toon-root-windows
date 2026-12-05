@@ -45,16 +45,24 @@ for /f "delims=" %%P in ('where python 2^>nul') do (
 
 where py >nul 2>&1
 if not errorlevel 1 (
-    py -3 -c "import requests, tkinter" >nul 2>&1
+    py -3 -c "import tkinter" >nul 2>&1
     if not errorlevel 1 (
-        echo Python launcher 'py -3' gevonden.
-        py -3 -B "%~dp0toon_root_windows.py"%APP_ARGS%
-        goto check_exit
+        py -3 -c "import requests" >nul 2>&1
+        if errorlevel 1 (
+            echo [INFO] Pakket 'requests' ontbreekt; automatisch installeren via pip...
+            py -3 -m pip install -r "%~dp0requirements.txt"
+        )
+        py -3 -c "import requests, tkinter" >nul 2>&1
+        if not errorlevel 1 (
+            echo Python launcher 'py -3' gevonden.
+            py -3 -B "%~dp0toon_root_windows.py"%APP_ARGS%
+            goto check_exit
+        )
     )
 )
 
 echo [FOUT] Geen werkende Python-installatie met 'requests' en 'tkinter' gevonden.
-echo Installeer Python 3.11+ en voer uit: pip install -r "%~dp0requirements.txt"
+echo Installeer Python 3.11+ (inclusief tcl/tk) en voer uit: pip install -r "%~dp0requirements.txt"
 pause
 exit /b 1
 
@@ -73,6 +81,13 @@ exit /b 0
 
 :try_python
 if not exist "%~1" exit /b 1
+"%~1" -c "import tkinter" >nul 2>&1
+if errorlevel 1 exit /b 1
+"%~1" -c "import requests" >nul 2>&1
+if errorlevel 1 (
+    echo [INFO] Pakket 'requests' ontbreekt voor "%~1"; installeren via pip...
+    "%~1" -m pip install -r "%~dp0requirements.txt"
+)
 "%~1" -c "import requests, tkinter" >nul 2>&1
 if errorlevel 1 exit /b 1
 set "PYTHON_EXE=%~1"
