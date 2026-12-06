@@ -1,5 +1,5 @@
 #!/bin/sh
-# Rewritten Toon 1 (qb2) & Toon 2 (nxt) root + configuration script.
+# Toon 1 (qb2) & Toon 2 (nxt) root + configuration script.
 # Strict POSIX sh syntax for BusyBox compatibility.
 
 LOG_FILE="/qmf/www/rsrc/log"
@@ -445,7 +445,7 @@ install_tsc_helper() {
                 printf 'tscs:245:respawn:/usr/bin/tsc >/var/log/tsc 2>&1\n' >> /etc/inittab
             fi
             init q >/dev/null 2>&1
-            log_msg "Installed rewritten /usr/bin/tsc helper daemon"
+            log_msg "Installed /usr/bin/tsc helper daemon"
         else
             rm -f /usr/bin/tsc.new
             ROOT_ERRORS=$((ROOT_ERRORS + 1))

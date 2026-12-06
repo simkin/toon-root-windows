@@ -3296,7 +3296,7 @@ class ToonRootGUI:
             active_preset = "root"
             ui, sw = matched_root
             if ui == "none":
-                mode_text = "Actieve payload: ROOT-PAYLOAD (Toon 1 & 2 zelfvoorzienend — installeert dropbear SSH & herschreven root-fixes)"
+                mode_text = "Actieve payload: ROOT-PAYLOAD (Toon 1 & 2 zelfvoorzienend — installeert Dropbear SSH, ToonStore & instellingen)"
             elif ui == "freetoon":
                 mode_text = (
                     "Actieve payload: ROOT-PAYLOAD + FREETOON (root + installeert FreeToon & start direct om)"
@@ -4121,7 +4121,7 @@ class ToonRootGUI:
 
         ttk.Label(
             wrap,
-            text="Herschreven root-scripts in toon_root/assets/ (toon_apply_root.sh & tsc_helper.sh); gebundelde pakketten: dropbear (qb2 & nxt), toonstore, freetoon, retoon en cacert.pem.",
+            text="Root-scripts in toon_root/assets/ (toon_apply_root.sh & tsc_helper.sh); gebundelde pakketten: dropbear (qb2 & nxt), toonstore, freetoon, retoon en cacert.pem.",
             wraplength=690,
             foreground="#475569",
         ).pack(anchor="w", pady=(8, 4))
