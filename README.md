@@ -4,9 +4,6 @@ Een Windows-tool waarmee je een **Eneco Toon 1 (`qb2`)** of **Toon 2 (`nxt`)** v
 
 De app draait tijdelijk een lokale DNS-server (`UDP/53`) en een nagebootst Service Center (`TCP/31080`) op je laptop, zet desgewenst automatisch een apart test-VLAN en Wi-Fi op via je UniFi-router, en levert daarna SSH (`dropbear`) en root-aanpassingen rechtstreeks vanaf je eigen machine.
 
-> [!NOTE]
-> Gebruik deze tool alleen op je eigen netwerk en je eigen Toon. Het wijzigen van DNS, VLAN's en firmware gebeurt op eigen risico.
-
 ---
 
 ## Screenshots
