@@ -366,9 +366,9 @@ class ToonRootGUI:
 
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title(f"Toon 1 & 2 Root Assistent v{__version__} (Windows + UniFi Router / Cloud)")
-        self.root.geometry("1060x880")
-        self.root.minsize(920, 760)
+        self.root.title(f"Toon 1 & 2 Root Assistent v{__version__}")
+        self.root.geometry("1100x900")
+        self.root.minsize(940, 780)
 
         self._is_closing = False
         self._unifi_busy = False
@@ -674,9 +674,13 @@ class ToonRootGUI:
         )
         top_status.pack(fill="x")
 
-        self.status_var = tk.StringVar(
-            value="Stap 1: Controleer de preflight checks en selecteer je Laptop IPv4-adres."
-        )
+        self._tab_default_banners = {
+            0: "Stap 1: Controleer of deze laptop klaar is en kies het juiste netwerk-IP.",
+            1: "Stap 2: Stel je router / test-Wi-Fi in (UniFi gaat automatisch; elke andere router handmatig).",
+            2: "Stap 3: Start de root-servers, verbind je Toon en volg de voortgang live.",
+            3: "Stap 4: Live logboek — kopieer of bewaar de regels als er ergens een fout optreedt.",
+        }
+        self.status_var = tk.StringVar(value=self._tab_default_banners[0])
         tk.Label(
             top_status,
             textvariable=self.status_var,
@@ -710,6 +714,11 @@ class ToonRootGUI:
             idx = self.notebook.index("current")
         except tk.TclError:
             return
+        cur_status = self.status_var.get().strip()
+        if idx in self._tab_default_banners and (
+            not cur_status or cur_status in self._tab_default_banners.values()
+        ):
+            self.status_var.set(self._tab_default_banners[idx])
         tab2_focus = (
             self.manual_instructions_text
             if self.router_mode_var.get() == "manual"
@@ -718,7 +727,7 @@ class ToonRootGUI:
         focus_targets = {
             0: self.ip_combo,
             1: tab2_focus,
-            2: self.btn_start if not (self.dns_server and self.dns_server.is_running) else self.payload_editor,
+            2: self.btn_start if not (self.dns_server and self.dns_server.is_running) else self.btn_stop,
             3: self.log_box,
         }
         target = focus_targets.get(idx)
@@ -730,67 +739,76 @@ class ToonRootGUI:
 
     def _build_tab_preflight(self) -> None:
         tab = ttk.Frame(self.notebook, padding=10)
-        self.notebook.add(tab, text="1. Preflight & Laptop-IP")
+        self.notebook.add(tab, text="1. Controle & Laptop-IP")
 
         intro = (
-            "Doel: Controleer of deze Windows-laptop klaar is om DNS (:53), Service Center (:31080) en Payload (standaard :80 of :31080) voor Toon 1 & Toon 2 te draaien.\n"
-            "• Gebruik Stap 2 voor automatisch VLAN/Wi-Fi op UniFi (lokaal of Cloud), of voor handmatige instructies op elke andere router."
+            "Doel: Controleer of deze laptop klaar is om met je Toon te verbinden en hem veilig te rooten.\n"
+            "• Kies hieronder je netwerk-IP, stel in Stap 2 je Wi-Fi in (elke router werkt — UniFi gaat automatisch), en start daarna in Stap 3."
         )
         ttk.Label(tab, text=intro, foreground="#1e293b", justify="left").pack(anchor="w", pady=(0, 8))
 
-        ip_frame = ttk.LabelFrame(tab, text="Netwerk- en Poortinstellingen", padding=10)
+        ip_frame = ttk.LabelFrame(tab, text="Netwerk-instellingen", padding=10)
         ip_frame.pack(fill="x", pady=(0, 8))
 
-        ttk.Label(ip_frame, text="Laptop IPv4 (bereikbaar voor Toon):", style="Card.TLabel").grid(
+        top_net = ttk.Frame(ip_frame, style="Card.TFrame")
+        top_net.pack(fill="x")
+        ttk.Label(top_net, text="Jouw netwerk-IP (Laptop IPv4):", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        self.ip_var = tk.StringVar()
+        self.ip_combo = ttk.Combobox(top_net, textvariable=self.ip_var, width=20)
+        self.ip_combo.pack(side="left", padx=(0, 6))
+        self.ip_combo.bind("<<ComboboxSelected>>", lambda _e: self._run_preflight_checks(user_initiated=True))
+        ttk.Button(top_net, text="Ververs IP's", command=self._on_refresh_ips).pack(side="left")
+
+        self.upstream_dns_var = tk.StringVar(value="1.1.1.1")
+        self.payload_port_var = tk.StringVar(value="80")
+        self.auto_payload_port_var = tk.BooleanVar(value=True)
+        self.use_1_1_inject_var = tk.BooleanVar(value=False)
+
+        self._adv_net_visible = False
+        self._btn_adv_net = ttk.Button(
+            top_net,
+            text="Geavanceerde poort-/DNS-opties ▸",
+            command=self._toggle_adv_net_panel,
+        )
+        self._btn_adv_net.pack(side="right")
+
+        self._adv_net_frame = ttk.Frame(ip_frame, style="Card.TFrame")
+        ttk.Label(self._adv_net_frame, text="Upstream DNS:", style="Card.TLabel").grid(
             row=0, column=0, sticky="w", padx=4, pady=4
         )
-        self.ip_var = tk.StringVar()
-        self.ip_combo = ttk.Combobox(ip_frame, textvariable=self.ip_var, width=22)
-        self.ip_combo.grid(row=0, column=1, sticky="w", padx=4, pady=4)
-        self.ip_combo.bind("<<ComboboxSelected>>", lambda _e: self._run_preflight_checks(user_initiated=True))
-        ttk.Button(ip_frame, text="Ververs IP's", command=self._on_refresh_ips).grid(
-            row=0, column=2, sticky="w", padx=4, pady=4
-        )
-
-        ttk.Label(ip_frame, text="Upstream DNS:", style="Card.TLabel").grid(
-            row=0, column=3, sticky="w", padx=(16, 4), pady=4
-        )
-        self.upstream_dns_var = tk.StringVar(value="1.1.1.1")
-        upstream_entry = ttk.Entry(ip_frame, textvariable=self.upstream_dns_var, width=15)
-        upstream_entry.grid(row=0, column=4, sticky="w", padx=4, pady=4)
+        upstream_entry = ttk.Entry(self._adv_net_frame, textvariable=self.upstream_dns_var, width=15)
+        upstream_entry.grid(row=0, column=1, sticky="w", padx=4, pady=4)
         upstream_entry.bind("<FocusOut>", lambda _e: self._run_preflight_checks())
         upstream_entry.bind("<Return>", lambda _e: self._run_preflight_checks(user_initiated=True))
 
-        ttk.Label(ip_frame, text="Payload-poort:", style="Card.TLabel").grid(
-            row=0, column=5, sticky="w", padx=(16, 4), pady=4
+        ttk.Label(self._adv_net_frame, text="Payload-poort:", style="Card.TLabel").grid(
+            row=0, column=2, sticky="w", padx=(16, 4), pady=4
         )
-        self.payload_port_var = tk.StringVar(value="80")
-        port_entry = ttk.Entry(ip_frame, textvariable=self.payload_port_var, width=8)
-        port_entry.grid(row=0, column=6, sticky="w", padx=4, pady=4)
+        port_entry = ttk.Entry(self._adv_net_frame, textvariable=self.payload_port_var, width=8)
+        port_entry.grid(row=0, column=3, sticky="w", padx=4, pady=4)
         port_entry.bind("<FocusOut>", lambda _e: self._run_preflight_checks())
         port_entry.bind("<Return>", lambda _e: self._run_preflight_checks(user_initiated=True))
-        self.auto_payload_port_var = tk.BooleanVar(value=True)
+        ttk.Button(
+            self._adv_net_frame,
+            text="Kies Vrije Poort",
+            command=self._pick_free_payload_port,
+        ).grid(row=0, column=4, sticky="w", padx=(10, 4), pady=4)
+
         ttk.Checkbutton(
-            ip_frame,
-            text="Kies automatisch 31080 (of vrije poort) indien payload-poort bezet is (80 = kortste injectie, aanbevolen)",
+            self._adv_net_frame,
+            text="Kies automatisch 31080 (of vrije poort) indien payload-poort bezet is (80 = aanbevolen)",
             variable=self.auto_payload_port_var,
             style="Card.TCheckbutton",
         ).grid(row=1, column=0, columnspan=5, sticky="w", padx=4, pady=(2, 0))
-        ttk.Button(
-            ip_frame,
-            text="Kies Vrije Poort",
-            command=self._pick_free_payload_port,
-        ).grid(row=1, column=5, columnspan=2, sticky="e", padx=4, pady=(2, 0))
-        self.use_1_1_inject_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
-            ip_frame,
-            text="Alleen voor hotspot/static-route: gebruik '1.1' (1.0.0.1) i.p.v. DNS 'r.t' (beide 16 tekens; laat uit bij gewone router/Opal)",
+            self._adv_net_frame,
+            text="Alleen voor hotspot/static-route: gebruik '1.1' (1.0.0.1) i.p.v. DNS 'r.t' (laat uit bij gewone router/Opal)",
             variable=self.use_1_1_inject_var,
             command=lambda: self._run_preflight_checks(user_initiated=True),
             style="Card.TCheckbutton",
-        ).grid(row=2, column=0, columnspan=7, sticky="w", padx=4, pady=(2, 0))
+        ).grid(row=2, column=0, columnspan=5, sticky="w", padx=4, pady=(2, 0))
 
-        checks_box = ttk.LabelFrame(tab, text="Preflight Controles (Automatische Diagnose)", padding=10)
+        checks_box = ttk.LabelFrame(tab, text="Automatische Systeemcontrole", padding=10)
         checks_box.pack(fill="both", expand=True)
 
         self.checks_text = tk.Text(
@@ -813,34 +831,34 @@ class ToonRootGUI:
         self._make_text_readonly_copyable(self.checks_text)
         self.checks_text.pack(fill="both", expand=True)
 
-        fix_row = ttk.Frame(checks_box, style="Card.TFrame")
-        fix_row.pack(fill="x", pady=(8, 0))
+        self._preflight_fix_row = ttk.Frame(checks_box, style="Card.TFrame")
+        self._preflight_fix_row.pack(fill="x", pady=(8, 0))
         self.btn_relaunch_admin = ttk.Button(
-            fix_row,
+            self._preflight_fix_row,
             text="Herstart als Administrator",
             command=self._relaunch_as_admin,
         )
         self.btn_relaunch_admin.pack(side="left")
         ttk.Button(
-            fix_row,
+            self._preflight_fix_row,
             text="DNS & Poort Hulp",
             command=self._diagnose_port_53,
         ).pack(side="left", padx=(6, 0))
-        ttk.Button(
-            fix_row,
+        self.btn_firewall_fix = ttk.Button(
+            self._preflight_fix_row,
             text="Windows Firewall Openzetten",
             command=self._add_firewall_rules,
-        ).pack(side="left", padx=(6, 0))
+        )
+        self.btn_firewall_fix.pack(side="left", padx=(6, 0))
         self.btn_sync_vlan_dns = ttk.Button(
-            fix_row,
+            self._preflight_fix_row,
             text="Sync UniFi VLAN DNS -> Laptop-IP",
             command=self._sync_unifi_dns_to_laptop_ip,
             state="disabled",
         )
-        self.btn_sync_vlan_dns.pack(side="left", padx=(6, 0))
         ttk.Button(
-            fix_row,
-            text="Kopieer Checks",
+            self._preflight_fix_row,
+            text="Kopieer Controle",
             command=self._copy_checks,
         ).pack(side="right")
 
@@ -857,6 +875,16 @@ class ToonRootGUI:
             command=lambda: self.notebook.select(1),
             style="Primary.TButton",
         ).pack(side="right")
+
+    def _toggle_adv_net_panel(self, force_show: bool | None = None) -> None:
+        show = (not self._adv_net_visible) if force_show is None else bool(force_show)
+        self._adv_net_visible = show
+        if show:
+            self._adv_net_frame.pack(fill="x", pady=(6, 0))
+            self._btn_adv_net.configure(text="Geavanceerde poort-/DNS-opties ▾")
+        else:
+            self._adv_net_frame.pack_forget()
+            self._btn_adv_net.configure(text="Geavanceerde poort-/DNS-opties ▸")
 
     def _build_tab_unifi(self) -> None:
         tab = ttk.Frame(self.notebook, padding=10)
@@ -887,7 +915,7 @@ class ToonRootGUI:
         router_type_box.pack(fill="x", pady=(0, 5))
         ttk.Radiobutton(
             router_type_box,
-            text="UniFi Router / Cloud Connector (automatisch VLAN & Wi-Fi via API)",
+            text="UniFi Router / Cloud Connector (automatisch VLAN & Wi-Fi)",
             variable=self.router_mode_var,
             value="unifi",
             command=self._on_router_mode_changed,
@@ -895,7 +923,7 @@ class ToonRootGUI:
         ).pack(side="left", padx=(4, 16))
         ttk.Radiobutton(
             router_type_box,
-            text="Andere router / Geen UniFi (handmatige router-instructies)",
+            text="Thuisrouter / Andere router (Ziggo, KPN, Fritz!Box, travelrouter)",
             variable=self.router_mode_var,
             value="manual",
             command=self._on_router_mode_changed,
@@ -911,30 +939,48 @@ class ToonRootGUI:
         ).pack(side="left")
         ttk.Button(
             nav_row,
-            text="Volgende: Stap 3 (Payload & Start Servers) ->",
-            command=lambda: self.notebook.select(2),
+            text="Volgende: Stap 3 (Start & Rooten) ->",
+            command=self._go_to_step3_from_tab2,
             style="Primary.TButton",
         ).pack(side="right")
 
         self.unifi_container = ttk.Frame(tab)
         self.unifi_container.pack(fill="both", expand=True)
 
-        # Profielbeheer: vooraf voorbereiden, automatisch bewaren en verwijderen
+        # Profielbeheer: optioneel en standaard compact ingeklapt voor thuisgebruikers
         prof_box = ttk.LabelFrame(
             self.unifi_container,
-            text="Locatie / Site Profielen (voorbereiden voor onderweg & opgeslagen API-keys)",
+            text="Locatieprofielen & API-keys (optioneel)",
             padding=6,
         )
         prof_box.pack(fill="x", pady=(0, 5))
 
-        ttk.Label(prof_box, text="Profielnaam:", style="Card.TLabel").grid(
+        prof_hdr = ttk.Frame(prof_box, style="Card.TFrame")
+        prof_hdr.pack(fill="x")
+        self._prof_visible = False
+        self._btn_prof_toggle = ttk.Button(
+            prof_hdr,
+            text="Profielen & key-opslag tonen ▸",
+            command=self._toggle_profiles_panel,
+        )
+        self._btn_prof_toggle.pack(side="left")
+        ttk.Label(
+            prof_hdr,
+            textvariable=self.profile_key_status_var,
+            foreground="#1d4ed8",
+            background="#ffffff",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="right", padx=4)
+
+        self._prof_body = ttk.Frame(prof_box, style="Card.TFrame")
+        ttk.Label(self._prof_body, text="Profielnaam:", style="Card.TLabel").grid(
             row=0, column=0, sticky="w", padx=4, pady=2
         )
-        self.profile_combo = ttk.Combobox(prof_box, textvariable=self.profile_var, width=24)
+        self.profile_combo = ttk.Combobox(self._prof_body, textvariable=self.profile_var, width=24)
         self.profile_combo.grid(row=0, column=1, sticky="ew", padx=4, pady=2)
         self.profile_combo.bind("<<ComboboxSelected>>", self._on_profile_selected)
 
-        prof_btns = ttk.Frame(prof_box, style="Card.TFrame")
+        prof_btns = ttk.Frame(self._prof_body, style="Card.TFrame")
         prof_btns.grid(row=0, column=2, columnspan=2, sticky="e", padx=4, pady=2)
         ttk.Button(prof_btns, text="Profiel / Key Opslaan", command=self._save_profile_manual).pack(
             side="left"
@@ -945,21 +991,12 @@ class ToonRootGUI:
         ttk.Button(prof_btns, text="Verwijder Profiel", command=self._delete_profile).pack(side="left")
 
         ttk.Checkbutton(
-            prof_box,
+            self._prof_body,
             text="API-key automatisch veilig opslaan na geslaagde verbinding (Windows DPAPI)",
             variable=self.auto_save_key_var,
             style="Card.TCheckbutton",
-        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=4, pady=1)
-
-        ttk.Label(
-            prof_box,
-            textvariable=self.profile_key_status_var,
-            foreground="#1d4ed8",
-            background="#ffffff",
-            font=("Segoe UI", 9, "bold"),
-        ).grid(row=1, column=2, columnspan=2, sticky="e", padx=4, pady=1)
-
-        prof_box.columnconfigure(1, weight=1)
+        ).grid(row=1, column=0, columnspan=4, sticky="w", padx=4, pady=1)
+        self._prof_body.columnconfigure(1, weight=1)
 
         # Stap 2A: Verbindingstype, URL & API-key
         step2a = ttk.LabelFrame(
@@ -1018,7 +1055,7 @@ class ToonRootGUI:
 
         self.chk_ignore_ssl = ttk.Checkbutton(
             step2a,
-            text="Self-signed TLS certificaat accepteren (standaard voor lokale UniFi-routers)",
+            text="Router-certificaat vertrouwen (standaard voor lokale UniFi-routers)",
             variable=self.unifi_ignore_ssl_var,
             style="Card.TCheckbutton",
         )
@@ -1046,9 +1083,21 @@ class ToonRootGUI:
         step2a.columnconfigure(3, weight=1)
 
         # Stap 2B: Pas ontgrendeld na succesvolle verbinding
+        self.unifi_feedback_var = tk.StringVar(
+            value="Tip: Stap 2B wordt actief zodra Stap 2A verbonden is. DHCP deelt .20-.250 uit zodat .10 vrij blijft voor een vast laptop-IP."
+        )
+        ttk.Label(
+            self.unifi_container,
+            textvariable=self.unifi_feedback_var,
+            foreground="#1e3a8a",
+            font=("Segoe UI", 9, "bold"),
+            wraplength=960,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 4))
+
         step2b = ttk.LabelFrame(
             self.unifi_container,
-            text="Stap 2B: Kies Console/Site, Bestaand of Nieuw Wi-Fi & Test-VLAN (ontgrendelt na verbinding)",
+            text="Stap 2B: Kies Console/Site, Bestaand of Nieuw Wi-Fi & Test-VLAN (ontgrendelt na stap 1)",
             padding=6,
         )
         step2b.pack(fill="x", pady=(0, 4))
@@ -1110,7 +1159,7 @@ class ToonRootGUI:
         ent_sub = ttk.Entry(step2b, textvariable=self.subnet_var, width=26)
         ent_sub.grid(row=3, column=1, sticky="ew", padx=4, pady=2)
 
-        ttk.Label(step2b, text="DHCP DNS-IP (laptop):", style="Card.TLabel").grid(
+        ttk.Label(step2b, text="DNS-adres voor Toon (laptop):", style="Card.TLabel").grid(
             row=3, column=2, sticky="w", padx=(12, 4), pady=2
         )
         dns_frame = ttk.Frame(step2b, style="Card.TFrame")
@@ -1188,23 +1237,11 @@ class ToonRootGUI:
             (self.btn_unifi_cleanup, "normal"),
         ]
 
-        self.unifi_feedback_var = tk.StringVar(
-            value="Tip: Stap 2B staat op slot tot Stap 2A geslaagd is. DHCP deelt op het test-VLAN .20-.250 uit zodat .10 vrij blijft voor een vast laptop-IP."
-        )
-        ttk.Label(
-            self.unifi_container,
-            textvariable=self.unifi_feedback_var,
-            foreground="#1e3a8a",
-            font=("Segoe UI", 9, "bold"),
-            wraplength=960,
-            justify="left",
-        ).pack(anchor="w", pady=(2, 6))
-
         # Alternatieve pagina voor routers zonder UniFi API (handmatige instructies)
         self.manual_router_container = ttk.Frame(tab)
         manual_box = ttk.LabelFrame(
             self.manual_router_container,
-            text="Handmatige Router-instructies (geen UniFi-router)",
+            text="Handmatige Router-instructies (Ziggo, KPN, Fritz!Box, TP-Link, enz.)",
             padding=10,
         )
         manual_box.pack(fill="both", expand=True)
@@ -1227,12 +1264,6 @@ class ToonRootGUI:
             command=self._open_gateway_in_browser,
         )
         self.btn_open_router.pack(side="left")
-        ttk.Button(
-            m_btns,
-            text="Router is ingesteld -> Ga naar Stap 3",
-            command=self._mark_manual_router_ready,
-            style="Primary.TButton",
-        ).pack(side="right")
 
         self.manual_instructions_text = scrolledtext.ScrolledText(
             manual_box,
@@ -1425,20 +1456,24 @@ class ToonRootGUI:
             state="disabled",
         )
         self.btn_open_ssh.pack(side="right", padx=(6, 0))
+
+        self.tools_row = ttk.Frame(live_box, style="Card.TFrame")
+        self.tools_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(self.tools_row, text="Na rooten & hulp:", style="Card.TLabel").pack(side="left")
         self.btn_test_root = ttk.Button(
-            self.ssh_row,
+            self.tools_row,
             text="Test Root (Bewijs)",
             command=self._show_test_root_dialog,
         )
         self.btn_test_root.pack(side="right", padx=(6, 0))
         self.btn_fw_update = ttk.Button(
-            self.ssh_row,
+            self.tools_row,
             text="Update Toon Firmware (SSH)",
             command=self._show_firmware_update_dialog,
         )
         self.btn_fw_update.pack(side="right", padx=(6, 0))
         ttk.Button(
-            self.ssh_row,
+            self.tools_row,
             text="Activatie & Recovery Hulp",
             command=self._show_activation_recovery_help,
         ).pack(side="right")
@@ -1472,7 +1507,7 @@ class ToonRootGUI:
 
         payload_box = ttk.LabelFrame(
             tab,
-            text="Payload Commando / Script (wordt als root op de Toon 1/2 uitgevoerd bij GetUpgrade)",
+            text="Root-keuze (wat wordt op Toon 1/2 geïnstalleerd)",
             padding=(8, 6),
         )
         payload_box.pack(fill="both", expand=True)
@@ -1481,32 +1516,26 @@ class ToonRootGUI:
         p_btns.pack(fill="x", pady=(0, 6))
         self.btn_root_payload = ttk.Button(
             p_btns,
-            text="Root-payload (Toon 1 & 2, zelfvoorzienend)",
+            text="Standaard Root (Toon 1 & 2)",
             command=self._set_root_payload,
             style="Primary.TButton",
         )
         self.btn_root_payload.pack(side="left")
         self.btn_test_payload = ttk.Button(
             p_btns,
-            text="Test-payload (scherm + herstart GUI)",
+            text="Alleen Testen (schermmelding)",
             command=self._set_test_payload,
             style="TButton",
         )
         self.btn_test_payload.pack(side="left", padx=6)
-        self.btn_diag_payload = ttk.Button(
+
+        self._adv_payload_visible = False
+        self._btn_adv_payload = ttk.Button(
             p_btns,
-            text="Diagnose-payload (ps/id check)",
-            command=self._set_diag_payload,
-            style="TButton",
+            text="Geavanceerd: script / diagnose ▸",
+            command=self._toggle_adv_payload_panel,
         )
-        self.btn_diag_payload.pack(side="left")
-        self.btn_load_payload = ttk.Button(
-            p_btns,
-            text="Laad Payload-bestand...",
-            command=self._load_payload_file,
-            style="TButton",
-        )
-        self.btn_load_payload.pack(side="left", padx=(6, 0))
+        self._btn_adv_payload.pack(side="right")
 
         self.payload_mode_var = tk.StringVar(
             value="Actieve payload: TEST-PAYLOAD (veilig — toont melding + herstart GUI)"
@@ -1545,7 +1574,7 @@ class ToonRootGUI:
         extra_row.pack(fill="x")
         tk.Label(
             extra_row,
-            text="Optioneel bij Root-payload:",
+            text="Optioneel extra uiterlijk:",
             bg="#f8fafc",
             fg="#0f172a",
             font=("Segoe UI", 9, "bold"),
@@ -1573,10 +1602,10 @@ class ToonRootGUI:
             command=lambda: self._refresh_extra_app_versions_async(force=True),
             state="disabled",
         )
-        self.btn_refresh_extra_apps.pack(side="right")
 
-        source_row = tk.Frame(extra_box, bg="#f8fafc")
-        source_row.pack(fill="x", pady=(1, 0))
+        self._extra_detail_frame = tk.Frame(extra_box, bg="#f8fafc")
+        source_row = tk.Frame(self._extra_detail_frame, bg="#f8fafc")
+        source_row.pack(fill="x", pady=(2, 0))
         self.chk_prefer_latest_extra = tk.Checkbutton(
             source_row,
             text="Voor FreeToon/ReToon: eerst nieuwste ophalen van GitHub (offline fallback: gebundeld)",
@@ -1601,7 +1630,7 @@ class ToonRootGUI:
         self.extra_app_versions_label.pack(side="right", fill="x", expand=True)
 
         self.chk_extra_ui_auto = tk.Checkbutton(
-            extra_box,
+            self._extra_detail_frame,
             text="Direct na rooten ook downloaden & starten op Toon (vereist internet op Wi-Fi; laat uit om alleen de app-tegel klaar te zetten)",
             variable=self.extra_ui_auto_switch_var,
             command=self._on_extra_ui_auto_switch_changed,
@@ -1624,12 +1653,32 @@ class ToonRootGUI:
             justify="left",
             anchor="w",
         )
-        self.extra_ui_hint_label.pack(fill="x")
+        self.extra_ui_hint_label.pack(fill="x", pady=(2, 0))
         self._update_extra_app_versions_label()
 
+        # Geavanceerd paneel (Diagnose-payload, eigen bestand laden en rauw bash-script) — standaard ingeklapt
+        self._adv_payload_frame = ttk.Frame(payload_box, style="Card.TFrame")
+        adv_p_bar = ttk.Frame(self._adv_payload_frame, style="Card.TFrame")
+        adv_p_bar.pack(fill="x", pady=(0, 4))
+        self.btn_diag_payload = ttk.Button(
+            adv_p_bar,
+            text="Diagnose-payload (ps/id check)",
+            command=self._set_diag_payload,
+            style="TButton",
+        )
+        self.btn_diag_payload.pack(side="left")
+        self.btn_load_payload = ttk.Button(
+            adv_p_bar,
+            text="Laad Payload-bestand...",
+            command=self._load_payload_file,
+            style="TButton",
+        )
+        self.btn_load_payload.pack(side="left", padx=(6, 0))
+
         self.payload_editor = scrolledtext.ScrolledText(
-            payload_box,
-            height=4,
+            self._adv_payload_frame,
+            height=7,
+            wrap="word",
             bg="#ffffff",
             fg="#0f172a",
             font=("Consolas", 10),
@@ -1642,15 +1691,36 @@ class ToonRootGUI:
         self._sync_runtime_payload_live(announce=False)
         self.payload_editor.bind("<KeyRelease>", lambda _e: self._sync_runtime_payload_live(announce=False))
 
+    def _toggle_adv_payload_panel(self, force_show: bool | None = None) -> None:
+        show = (not self._adv_payload_visible) if force_show is None else bool(force_show)
+        self._adv_payload_visible = show
+        if show:
+            self._adv_payload_frame.pack(fill="both", expand=True, pady=(2, 0))
+            self._btn_adv_payload.configure(text="Geavanceerd: script / diagnose ▾")
+        else:
+            self._adv_payload_frame.pack_forget()
+            self._btn_adv_payload.configure(text="Geavanceerd: script / diagnose ▸")
+
     def _build_tab_logs(self) -> None:
         tab = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(tab, text="4. Live Logs")
+
+        ttk.Label(
+            tab,
+            text="Alleen nodig als iets blijft hangen of als je de technische logregels wilt bewaren/delen.",
+            foreground="#334155",
+        ).pack(anchor="w", pady=(0, 6))
 
         toolbar = ttk.Frame(tab)
         toolbar.pack(fill="x", pady=(0, 8))
         ttk.Button(toolbar, text="Kopieer Logs", command=self._copy_logs).pack(side="left")
         ttk.Button(toolbar, text="Sla Logs Op...", command=self._save_logs).pack(side="left", padx=6)
         ttk.Button(toolbar, text="Wis Logs", command=self._clear_logs).pack(side="left")
+        ttk.Button(
+            toolbar,
+            text="<- Terug naar Stap 3",
+            command=lambda: self.notebook.select(2),
+        ).pack(side="right")
 
         self.log_box = scrolledtext.ScrolledText(
             tab,
@@ -1665,6 +1735,22 @@ class ToonRootGUI:
         )
         self._make_text_readonly_copyable(self.log_box)
         self.log_box.pack(fill="both", expand=True)
+
+    def _toggle_profiles_panel(self, force_show: bool | None = None) -> None:
+        show = (not self._prof_visible) if force_show is None else bool(force_show)
+        self._prof_visible = show
+        if show:
+            self._prof_body.pack(fill="x", pady=(6, 0))
+            self._btn_prof_toggle.configure(text="Profielen & key-opslag verbergen ▾")
+        else:
+            self._prof_body.pack_forget()
+            self._btn_prof_toggle.configure(text="Profielen & key-opslag tonen ▸")
+
+    def _go_to_step3_from_tab2(self) -> None:
+        if self.router_mode_var.get() == "manual":
+            self._mark_manual_router_ready()
+        else:
+            self.notebook.select(2)
 
     def _sync_mode_widgets(self) -> None:
         is_cloud = self.conn_mode_var.get() == "cloud"
@@ -1772,11 +1858,18 @@ class ToonRootGUI:
         self.vlan_dns_var.set(ip)
 
     def _refresh_cleanup_status(self) -> None:
-        if self.router_mode_var.get() == "manual" and not (
-            self.created_network_id or self.created_wifi_id or self.modified_wifi_snapshot
-        ):
+        servers_running = bool(
+            (self.dns_server and self.dns_server.is_running)
+            or (self.toon_runtime and self.toon_runtime.is_running)
+        )
+        has_unifi = bool(self.created_network_id or self.created_wifi_id or self.modified_wifi_snapshot)
+        if hasattr(self, "btn_finish_cleanup"):
+            self.btn_finish_cleanup.configure(
+                state="normal" if (servers_running or has_unifi) else "disabled"
+            )
+        if self.router_mode_var.get() == "manual" and not has_unifi:
             self.cleanup_status_var.set(
-                "Handmatige router-modus: vergeet na het rooten niet je tijdelijke Wi-Fi / DHCP DNS op je eigen router terug te zetten."
+                "Handmatige router-modus: zet na het rooten je tijdelijke Wi-Fi / router-DNS weer terug."
             )
             return
         if self.modified_wifi_snapshot is not None:
@@ -1790,7 +1883,11 @@ class ToonRootGUI:
                 f"Actief op UniFi: VLAN '{self.vlan_name_var.get().strip()}' / Wi-Fi '{self.ssid_var.get().strip()}' — ruim op na het rooten."
             )
         else:
-            self.cleanup_status_var.set("Geen actief test-VLAN/Wi-Fi aangemaakt in deze sessie.")
+            self.cleanup_status_var.set(
+                "Servers draaien — klik na het rooten om alles netjes te stoppen."
+                if servers_running
+                else "Geen actieve servers of test-VLAN/Wi-Fi in deze sessie."
+            )
 
     def _on_router_mode_changed(self) -> None:
         is_manual = self.router_mode_var.get() == "manual"
@@ -1943,8 +2040,12 @@ class ToonRootGUI:
             pl_port = 80
         if pl_port == 31080:
             okpl, msgpl = ok31080, f"gedeeld met Service Center (TCP/31080)"
+            pl_owners: list[str] = []
         else:
             okpl, _, msgpl = resolve_bind_ip(pl_port, "tcp", selected_ip)
+            pl_owners = [] if okpl else get_port_owners(pl_port, "tcp")
+
+        sc_owners = [] if ok31080 else get_port_owners(31080, "tcp")
 
         if ok53 and ok31080 and okpl:
             if bind_host == "0.0.0.0":
@@ -1966,6 +2067,17 @@ class ToonRootGUI:
                 "• Windows staat gewone gebruikersprogramma's niet toe om DNS-poort 53 te gebruiken.\n"
                 "• Oplossing: klik hieronder op 'Herstart als Administrator' (of start via start_toon_root.bat)."
             )
+        elif ok53 and (not okpl or not ok31080):
+            tcp_owners_text = "; ".join(pl_owners or sc_owners)
+            blocked_desc = f"Payload-poort TCP/{pl_port}" if not okpl else "Service Center TCP/31080"
+            hints = [f"• DNS-poort 53 is vrij, maar {blocked_desc} is al bezet door een ander programma."]
+            if tcp_owners_text:
+                hints.append(f"• Gevonden proces: {tcp_owners_text}")
+            if not okpl and pl_port != 31080 and ok31080:
+                hints.append(
+                    "• Snelle oplossing: sluit dat programma (bijv. lokale webserver/IIS/Skype) óf klik op Tab 1 bij 'Geavanceerde poort-/DNS-opties' op 'Kies Vrije Poort' (31080)."
+                )
+            verdict = "PROBLEEM GEVONDEN: TCP-poort al bezet\n" + "\n".join(hints)
         else:
             joined_owners = " ".join(owners).lower()
             hints: list[str] = []
@@ -1991,14 +2103,21 @@ class ToonRootGUI:
             f"Service Center (TCP 31080): {'OK' if ok31080 else 'GEBLOKKEERD'} — {msg31080}",
             f"Payload (TCP {pl_port}): {'OK' if okpl else 'GEBLOKKEERD'} — {msgpl}",
             "",
-            "Processen op UDP/53:" if owners else "Geen proces-eigenaar gevonden (start als Admin om systeemdiensten te zien).",
+            "Processen op UDP/53:" if owners else "Geen proces-eigenaar op UDP/53 gevonden (start als Admin om systeemdiensten te zien).",
         ]
         tech_lines.extend(f"  • {o}" for o in owners)
+        if pl_owners:
+            tech_lines.append(f"\nProcessen op TCP/{pl_port}:")
+            tech_lines.extend(f"  • {o}" for o in pl_owners)
+        if sc_owners:
+            tech_lines.append("\nProcessen op TCP/31080:")
+            tech_lines.extend(f"  • {o}" for o in sc_owners)
         tech_lines.extend(
             [
                 "",
                 "Eventuele PowerShell-commando's (als Administrator):",
                 "  Get-NetUDPEndpoint -LocalPort 53 | Select-Object LocalAddress, OwningProcess",
+                f"  Get-NetTCPConnection -LocalPort {pl_port} | Select-Object LocalAddress, OwningProcess",
                 "  Stop-Service SharedAccess  # alleen nodig als Windows Internet Connection Sharing blokkeert",
             ]
         )
@@ -2237,6 +2356,13 @@ class ToonRootGUI:
         self.btn_open_router.configure(state="normal" if self._detected_gateway else "disabled")
 
         sections: list[tuple[str, str]] = [
+            ("heading", "Kort 3-stappenplan voor je eigen router\n"),
+            (
+                "normal",
+                "1) Maak op je router bij voorkeur een tijdelijk 2.4 GHz Wi-Fi (bijv. Toon-Root-Lab, WPA2, géén gastnetwerk).\n"
+                f"2) Zet bij DHCP op dat netwerk de DNS-server op jouw laptop-IP ({laptop_ip}) en laat secundaire DNS leeg.\n"
+                "3) Klik rechtsonder op 'Volgende: Stap 3' — hieronder staan de exacte aandachtspunten per stap.\n\n",
+            ),
             (
                 "heading",
                 "Advies: maak bij voorkeur een TIJDELIJK nieuw Wi-Fi-netwerk aan op je router\n",
@@ -2667,12 +2793,14 @@ class ToonRootGUI:
         has_error = False
         has_warn = False
 
-        # 1. Admin check
+        # 1. Admin check (knop alleen zichtbaar tonen wanneer elevation echt nodig is)
         if is_windows_admin():
             self.btn_relaunch_admin.configure(text="✓ Al Administrator", state="disabled")
+            self.btn_relaunch_admin.pack_forget()
             entries.append(("ok", "[OK] Windows Administrator-rechten actief (poort UDP/53 binden toegestaan).\n"))
         else:
             self.btn_relaunch_admin.configure(text="Herstart als Administrator", state="normal")
+            self.btn_relaunch_admin.pack(side="left", before=self.btn_firewall_fix)
             has_warn = True
             entries.append(
                 (
@@ -2764,7 +2892,20 @@ class ToonRootGUI:
                         f"[LET OP] Draaiende servers staan nog ingesteld op {self.toon_runtime.laptop_ip} (niet {selected_ip}) — stop/herstart servers op Tab 3.\n",
                     )
                 )
-            self.btn_sync_vlan_dns.configure(state="normal" if (can_sync_vlan_dns and self._unifi_verified) else "disabled")
+            if can_sync_vlan_dns and self._unifi_verified:
+                self.btn_sync_vlan_dns.configure(state="normal")
+                if not self.btn_sync_vlan_dns.winfo_manager():
+                    self.btn_sync_vlan_dns.pack(side="left", padx=(6, 0), after=self.btn_firewall_fix)
+            else:
+                self.btn_sync_vlan_dns.configure(state="disabled")
+                self.btn_sync_vlan_dns.pack_forget()
+
+        if self.use_1_1_inject_var.get() or (
+            self.payload_port_var.get().strip() not in ("", "80")
+        ) or (
+            self.upstream_dns_var.get().strip() not in ("", "1.1.1.1")
+        ):
+            self._toggle_adv_net_panel(force_show=True)
 
         # 4. Upstream DNS & korte hostmodus
         if not upstream_dns:
@@ -3099,18 +3240,28 @@ class ToonRootGUI:
             self.chk_extra_ui_auto.configure(state="disabled")
             self.chk_prefer_latest_extra.configure(state="disabled", fg="#64748b")
             self.btn_refresh_extra_apps.configure(state="disabled")
+            self.btn_refresh_extra_apps.pack_forget()
+            self._extra_detail_frame.pack_forget()
             self.extra_ui_hint_label.configure(fg="#334155")
         elif ui == "freetoon":
             self.chk_extra_ui_auto.configure(state="normal")
             self.chk_prefer_latest_extra.configure(state="normal", fg="#0f172a")
             if not self._extra_fetch_busy:
                 self.btn_refresh_extra_apps.configure(state="normal")
+            if not self.btn_refresh_extra_apps.winfo_manager():
+                self.btn_refresh_extra_apps.pack(side="right")
+            if not self._extra_detail_frame.winfo_manager():
+                self._extra_detail_frame.pack(fill="x", pady=(2, 0), before=self.extra_ui_hint_label)
             self.extra_ui_hint_label.configure(fg="#1e40af")
         else:
             self.chk_extra_ui_auto.configure(state="normal")
             self.chk_prefer_latest_extra.configure(state="normal", fg="#0f172a")
             if not self._extra_fetch_busy:
                 self.btn_refresh_extra_apps.configure(state="normal")
+            if not self.btn_refresh_extra_apps.winfo_manager():
+                self.btn_refresh_extra_apps.pack(side="right")
+            if not self._extra_detail_frame.winfo_manager():
+                self._extra_detail_frame.pack(fill="x", pady=(2, 0), before=self.extra_ui_hint_label)
             self.extra_ui_hint_label.configure(fg="#92400e")
         self._update_extra_app_versions_label()
 
@@ -3239,6 +3390,7 @@ class ToonRootGUI:
             return
         self.payload_editor.delete("1.0", "end")
         self.payload_editor.insert("1.0", content)
+        self._toggle_adv_payload_panel(force_show=True)
         self._sync_runtime_payload_live(announce=True)
         self._append_log(f"Payload geladen uit {path}")
 
@@ -3263,6 +3415,7 @@ class ToonRootGUI:
     def _set_diag_payload(self) -> None:
         self.payload_editor.delete("1.0", "end")
         self.payload_editor.insert("1.0", SSH_CHECK_PAYLOAD)
+        self._toggle_adv_payload_panel(force_show=True)
         self._sync_runtime_payload_live(announce=True)
         self._append_log("Diagnose-payload ingesteld (ps/id naar /tmp/toon_root_check.txt)")
 
@@ -3428,7 +3581,8 @@ class ToonRootGUI:
         top_row.pack(fill="x", pady=(0, 8))
         ttk.Label(top_row, text="Toon IP-adres:").pack(side="left")
         ip_var = tk.StringVar(value=self._detected_toon_ip)
-        ttk.Entry(top_row, textvariable=ip_var, width=22).pack(side="left", padx=(8, 8))
+        ip_entry = ttk.Entry(top_row, textvariable=ip_var, width=22)
+        ip_entry.pack(side="left", padx=(8, 8))
         btn_run = ttk.Button(top_row, text="Test Root Nu", style="Primary.TButton")
         btn_run.pack(side="left")
 
@@ -3478,6 +3632,7 @@ class ToonRootGUI:
                 self.btn_copy_ssh.configure(state="normal")
                 self.btn_open_ssh.configure(state="normal")
                 self.toon_ssh_var.set(f"Toon IP: {proof.toon_ip}  |  SSH: ssh root@{proof.toon_ip}  (wachtwoord: toon)")
+                btn_open_dlg.configure(state="normal")
                 gaps = self._collect_proof_gaps(proof)
                 if not gaps:
                     self._set_live_check(
@@ -3534,6 +3689,7 @@ class ToonRootGUI:
             threading.Thread(target=_worker, name="ToonRootProbe", daemon=True).start()
 
         btn_run.configure(command=_start_probe)
+        ip_entry.bind("<Return>", lambda _e: _start_probe())
         btn_row = ttk.Frame(wrap)
         btn_row.pack(fill="x", pady=(8, 0))
         ttk.Button(
@@ -3545,6 +3701,13 @@ class ToonRootGUI:
                 self.set_status("Root-bewijs gekopieerd naar klembord."),
             ),
         ).pack(side="left")
+        btn_open_dlg = ttk.Button(
+            btn_row,
+            text="Open SSH",
+            command=self._open_ssh_terminal,
+            state="disabled",
+        )
+        btn_open_dlg.pack(side="left", padx=(8, 0))
         ttk.Button(btn_row, text="Sluiten", command=dlg.destroy).pack(side="right")
 
         if is_valid_ipv4(self._detected_toon_ip):
@@ -3618,13 +3781,11 @@ class ToonRootGUI:
         ).pack(anchor="w", pady=(0, 8))
 
         info_txt = (
-            "Dit voert eerst verplichte veiligheidschecks uit (SSH root, schijfruimte, internet en lokale servers) "
-            "voordat update-rooted.sh gestart mag worden.\n"
-            "• Zet Toon op normaal internet/Wi-Fi (bijv. thuis-Wi-Fi) en vul Toon's huidige IP in "
-            "(zie Toon: Instellingen -> Internet). Update je via travelrouter? Herstel eerst DHCP DNS naar automatisch + WAN aan.\n"
-            "• PowerShell-instructie voor update-rooted.sh: kies bijv. 5.49.19 of 6.3.30, antwoord exact 'yes' (geen 'y'/'ja') "
-            "op alle 3 vragen (download, upgrade én fixes!) en geef pas daarna 'reboot' (stroom NIET loshalen!). "
-            "Vraagt hij na een eerdere afbreking om 'resume (yes) or restart (no)'? Kies 'no' voor een schone start."
+            "Veiligheidschecks worden vooraf uitgevoerd (SSH root, vrije ruimte, internet, Toon-commando's en lokale servers):\n"
+            "1) Zet Toon op normaal internet/Wi-Fi (thuis-Wi-Fi) en vul Toon's IP in (Instellingen -> Internet). "
+            "Bij een travelrouter eerst DHCP DNS op automatisch + WAN aan zetten.\n"
+            "2) In PowerShell straks: vraagt hij bij eerdere afbreking om 'resume/restart', kies 'no'. Kies bijv. 6.3.30 of 5.49.19, "
+            "antwoord exact 'yes' (geen 'y'/'ja') op de 3 vragen en typ pas na afloop 'reboot' (stroom NIET loshalen!)."
         )
         ttk.Label(wrap, text=info_txt, justify="left", wraplength=700, foreground="#1e293b").pack(
             anchor="w", pady=(0, 8)
@@ -3634,7 +3795,8 @@ class ToonRootGUI:
         ip_row.pack(fill="x", pady=(0, 8))
         ttk.Label(ip_row, text="Toon IP-adres:").pack(side="left")
         fw_ip_var = tk.StringVar(value=self._detected_toon_ip)
-        ttk.Entry(ip_row, textvariable=fw_ip_var, width=22).pack(side="left", padx=(8, 8))
+        fw_ip_entry = ttk.Entry(ip_row, textvariable=fw_ip_var, width=22)
+        fw_ip_entry.pack(side="left", padx=(8, 8))
         btn_check = ttk.Button(ip_row, text="1. Controleer Vereisten", style="Primary.TButton")
         btn_check.pack(side="left")
         btn_stop_local = ttk.Button(ip_row, text="Stop Lokale Servers")
@@ -3643,13 +3805,13 @@ class ToonRootGUI:
         mode_var = tk.StringVar(value="upgrade")
         ttk.Radiobutton(
             wrap,
-            text="Interactieve firmware-upgrade naar nieuwere/5.x/6.x versie (aanbevolen: sh /root/update-rooted.sh)",
+            text="Interactieve firmware-upgrade naar bijv. 5.49.19 of 6.3.30 (aanbevolen)",
             value="upgrade",
             variable=mode_var,
         ).pack(anchor="w", pady=2)
         ttk.Radiobutton(
             wrap,
-            text="Alleen ná firmware-upgrade (5.x/6.x): lokale root/TSC-bestanden herstellen (-f, niet voor 4.9.x)",
+            text="(Geavanceerd / herstel ná 5.x/6.x-update): alleen TSC/root-bestanden herstellen (-f, niet voor 4.9.x)",
             value="fix",
             variable=mode_var,
         ).pack(anchor="w", pady=(2, 8))
@@ -3828,6 +3990,7 @@ class ToonRootGUI:
             self.set_status(f"Firmware-update SSH-commando gekopieerd voor {ip} (wachtwoord: toon).")
 
         btn_check.configure(command=_run_preupdate_checks)
+        fw_ip_entry.bind("<Return>", lambda _e: _run_preupdate_checks())
         btn_stop_local.configure(command=_stop_local_servers_here)
         btn_launch.configure(command=_launch_fw_ssh)
         btn_copy_fw.configure(command=_copy_fw_cmd)
@@ -3912,7 +4075,12 @@ class ToonRootGUI:
             padx=12,
             pady=10,
         )
-        txt.insert("1.0", help_body)
+        txt.tag_configure("heading", font=("Segoe UI", 10, "bold"), foreground="#1d4ed8")
+        for line in help_body.splitlines(keepends=True):
+            if line[:2] in ("1.", "2.", "3.", "4.", "5.") and len(line) > 3 and line[2] == " ":
+                txt.insert("end", line, "heading")
+            else:
+                txt.insert("end", line)
         self._make_text_readonly_copyable(txt)
         txt.pack(fill="both", expand=True, padx=10, pady=(10, 4))
 
@@ -5509,6 +5677,7 @@ class ToonRootGUI:
             self.set_status(
                 f"Actief op {laptop_ip} (DNS :53, Service Center :31080, Payload :{payload_port}) — verbind Toon met test-Wi-Fi."
             )
+            self._refresh_cleanup_status()
             self._run_preflight_checks()
 
         if os.name == "nt":
@@ -5638,6 +5807,7 @@ class ToonRootGUI:
             self.btn_stop.configure(state="disabled")
             self.btn_selftest.configure(state="disabled")
             self._set_step_state("servers", "pending")
+            self._refresh_cleanup_status()
             self.set_status("Gestopt.")
 
     def _load_settings(self) -> None:

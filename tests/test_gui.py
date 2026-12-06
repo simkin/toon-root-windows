@@ -103,10 +103,13 @@ class GuiAndSelfTestTests(unittest.TestCase):
                 root.withdraw()
                 gui = ToonRootGUI(root)
                 try:
-                    # Stap 2B moet initieel vergrendeld zijn tot Stap 2A geverifieerd is
+                    # Stap 2B moet initieel vergrendeld zijn tot Stap 2A geverifieerd is; geavanceerde panelen starten compact
                     self.assertFalse(gui._unifi_verified)
                     self.assertEqual(str(gui.btn_unifi_provision.cget("state")), "disabled")
                     self.assertEqual(str(gui.btn_unifi_cleanup.cget("state")), "disabled")
+                    self.assertFalse(gui._adv_net_visible)
+                    self.assertFalse(gui._prof_visible)
+                    self.assertFalse(gui._adv_payload_visible)
 
                     # Vooraf profiel + API-key voorbereiden zonder netwerkverbinding
                     gui.profile_var.set("Klant A")
@@ -669,6 +672,26 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     with patch("toon_root.gui.resolve_ssh_executable", return_value=None):
                         gui._run_preflight_checks()
                     self.assertIn("Geen SSH-client ('ssh') gevonden", gui.checks_text.get("1.0", "end-1c"))
+
+                    # UI/UX: banner beweegt mee met handmatige tabwissel zonder actieve melding te overschrijven,
+                    # _set_diag_payload klapt geavanceerd paneel open, en btn_finish_cleanup is disabled zonder activiteit.
+                    self.assertEqual(str(gui.btn_finish_cleanup.cget("state")), "disabled")
+                    self.assertTrue(gui._adv_payload_visible)
+                    gui._toggle_adv_payload_panel(force_show=False)
+                    self.assertFalse(gui._adv_payload_visible)
+                    gui._toggle_adv_net_panel(force_show=True)
+                    self.assertTrue(gui._adv_net_visible)
+                    gui._toggle_adv_net_panel(force_show=False)
+                    self.assertFalse(gui._adv_net_visible)
+
+                    gui.status_var.set(gui._tab_default_banners[0])
+                    gui.notebook.select(1)
+                    gui._on_tab_changed()
+                    self.assertIn("Stap 2:", gui.status_var.get())
+                    gui.status_var.set("Aangepaste actieve status")
+                    gui.notebook.select(2)
+                    gui._on_tab_changed()
+                    self.assertEqual(gui.status_var.get(), "Aangepaste actieve status")
 
                     gui.toon_runtime = None
                 finally:
