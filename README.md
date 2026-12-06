@@ -25,7 +25,9 @@ De app draait tijdelijk een lokale DNS-server (`UDP/53`) en een nagebootst Servi
 
 - Windows 10 of 11 (Administrator-rechten zijn nodig om poort `53` te openen)
 - Python 3.11 of hoger (standaard Windows-installer, inclusief `tkinter`)
-- Twee Python-pakketten uit [requirements.txt](requirements.txt): `requests` en `urllib3`
+- Twee Python-pakketten uit [requirements.txt](requirements.txt): `requests` en `urllib3` (worden door [start_toon_root.bat](start_toon_root.bat) zo nodig automatisch via `pip` geïnstalleerd)
+- **OpenSSH-client (`ssh.exe`)**: standaard ingebouwd in Windows 10/11 (nodig voor `Test Root (Bewijs)`, `Open SSH` en firmware-updates; de tool controleert dit bij Stap 1 en geeft aanwijzingen als hij ontbreekt)
+- **Geen `git` nodig:** als standalone ZIP te gebruiken (ook de ingebouwde zelf-update gebruikt zonder `git` automatisch de GitHub release-ZIP)
 - Een Wi-Fi-netwerk waarop de Toon en jouw laptop met elkaar kunnen praten:
   - Voor **Toon 1** is **2.4 GHz (WPA2)** verplicht (5 GHz werkt niet op Toon 1).
   - Voor **Toon 2** werkt zowel 2.4 GHz als 5 GHz (2.4 GHz zonder Band Steering blijft het veiligst).
@@ -35,17 +37,21 @@ De app draait tijdelijk een lokale DNS-server (`UDP/53`) en een nagebootst Servi
 
 ## Installatie & starten
 
+### Zonder Git (aanbevolen voor de meeste gebruikers)
+1. Download de nieuwste versie via [GitHub Releases](https://github.com/simkin/toon-root-windows/releases/latest) en pak het ZIP-bestand uit (bijv. naar `C:\toon-root`).
+2. Dubbelklik op [start_toon_root.bat](start_toon_root.bat). Dit script vraagt automatisch om Administrator-rechten, zoekt een werkende Python-installatie (waarbij de Windows Store-stub wordt overgeslagen) en installeert indien nodig automatisch `requirements.txt` via `pip`.
+
+### Met Git / vanaf terminal
 ```powershell
 git clone https://github.com/simkin/toon-root-windows.git
-cd toon-root-windows
-pip install -r requirements.txt
+cd toon-root
+.\start_toon_root.bat
 ```
 
-Start de tool bij voorkeur via [start_toon_root.bat](start_toon_root.bat). Dat script vraagt automatisch om Administrator-rechten en zoekt je Python-installatie op (waarbij de kapotte Windows Store `python.exe`-stub wordt overgeslagen).
-
-Rechtstreeks vanuit een Administrator-terminal starten kan ook:
+Rechtstreeks vanuit een Administrator-terminal starten (als `requests` al geïnstalleerd is) kan ook:
 
 ```powershell
+pip install -r requirements.txt
 python -B toon_root_windows.py
 ```
 
@@ -55,7 +61,7 @@ python -B toon_root_windows.py
 
 ### Stap 1 — Controleer je laptop
 1. Kies bovenaan het IPv4-adres van de netwerkkaart waarmee je straks op hetzelfde netwerk zit als de Toon. De standaard Payload-poort is `80` en het `<Ver>`-veld gebruikt de korte 16-teken hostnaam `r.t` (`7.;curl r.t|sh;;`, exact even kort als `1.1`), die onze DNS-server automatisch omzet naar jouw laptop-IP; laat het vinkje voor `1.1` (`1.0.0.1`) **uit** achter een normale router, UniFi of GL.iNet Opal (dat is alleen zinvol als je een hotspot/static route voor `1.0.0.1` hebt). Laat **Upstream DNS** gerust op `1.1.1.1` staan (niet aanpassen naar je laptop-IP): dit veld wordt alleen gebruikt voor eventuele internetdomeinen als er WAN is, en de hele tool werkt ook **volledig offline zonder internet/WAN** (nieuwe FreeToon/ReToon releases haalt Windows zelf op of komen uit de meegeleverde offline bundel).
-2. Kijk de checklist na. Onderaan staan directe knoppen om **Windows Firewall Openzetten** uit te voeren of via **DNS & Poort Hulp** te zien wat poort `53` bezet houdt. Ook bij het starten van de servers controleert de tool nogmaals je firewallregels en kan hij ze via UAC direct voor je toevoegen.
+2. Kijk de checklist na. De app controleert automatisch beheerdersrechten, IP/gateway, poorten, Windows Firewall-regels én of **OpenSSH-client (`ssh`)** en **PowerShell** aanwezig zijn (met concrete aanwijzingen als iets ontbreekt). Onderaan staan directe knoppen om **Windows Firewall Openzetten** uit te voeren of via **DNS & Poort Hulp** te zien wat poort `53` bezet houdt. Ook bij het starten van de servers controleert de tool nogmaals je firewallregels en kan hij ze via UAC direct voor je toevoegen.
 
 ### Stap 2 — Stel je Wi-Fi / DNS in
 Kies bovenaan één van de twee opties:
@@ -74,8 +80,8 @@ Kies bovenaan één van de twee opties:
    - **Nog niet geactiveerde Toon (activatiewizard):** klik op *Activeren*, vul een willekeurige code van 10 tekens in (zo nodig herhalen), accepteer het scherm met lege instellingen, **wacht 10 seconden en haal even de stroom eraf**. Na herstart druk je rechtsboven op *Klaar*/*Finish*, en ga je naar **Instellingen → Software**.
    - **Al geactiveerde Toon:** ga op de Toon naar **Instellingen → Software** (of herstart eerst de Toon).
 4. Volg de voortgang in **Stap 3B**: de tool bewaakt automatisch elke fase (DNS, Service Center `:31080`, activatie/`GetUpgrade`, payload en script-afronding) en toont bij een blokkade zelf een begeleide melding met directe actieknoppen (*Windows Firewall Openzetten*, *Activatie & Netwerk Hulp*, *Controleer Router / DNS*, *Test Lokale Servers*), zonder dat je zelf *Live Logs* hoeft uit te pluizen. Voor handmatige uitleg staat daar ook **Activatie & Recovery Hulp**.
-5. Zodra de Toon `/payload.sh` heeft opgehaald, zie je de uitvoer-mijlpalen live op regel `5.` en in **Live Logs** (uitgelezen vanaf `http://<Toon-IP>/rsrc/log`). Na succesvol rooten zet de app automatisch een hostname-profiel (`toon`, `qb-...`, zonder oud IP vast te pinnen) in `%USERPROFILE%\.ssh\config`, zodat kaal **`ssh root@toon`** of **`ssh root@<commonname>`** werkt zodra je router lokale DHCP-hostnamen oplost — terwijl **Kopieer SSH** en **Open SSH** voor IP-adressen altijd alle benodigde legacy opties meesturen. Met **Test Root (Bewijs)** controleert de tool live via SSH (`uid=0`, Dropbear, TSC, ToonStore, activatie, firewall en vrije ruimte) of alles echt werkt.
-6. Wil je een oudere `4.9.x` recovery-firmware (waarop het extra TSC-menu in *Instellingen* nog ontbreekt) daarna bijwerken naar `5.x`? Zet Toon via **Stop Servers & Ruim Test-VLAN/Wi-Fi Op** weer op je gewone Wi-Fi met internet, klik op **Update Toon Firmware (SSH)** en draai stap **1. Controleer Vereisten** (blokkeert onveilige updates als SSH, vrije ruimte, normale DNS of GitHub-internet ontbreken) voordat **2. Start Update** opent (`update-rooted.sh`).
+5. Zodra de Toon `/payload.sh` heeft opgehaald, zie je de uitvoer-mijlpalen live op regel `5.` en in **Live Logs** (uitgelezen vanaf `http://<Toon-IP>/rsrc/log`). Stap 5 wordt daarna **pas `[OK] Root BEWEZEN`** nadat een automatische live SSH-check (`uid=0`, Dropbear, `/usr/bin/tsc`, `activated=1`) én een controle zonder `[WARN]`/`[FAIL]` slagen. De app slaat ook een hostname-profiel (`toon`, `qb-...`, zonder oud IP vast te pinnen) op in `%USERPROFILE%\.ssh\config`, terwijl **Kopieer SSH** en **Open SSH** altijd een los PowerShell-venster met alle benodigde legacy-opties openen (compatibel met Dropbear `2014.66`/`2015.71`, oudere OpenSSH en Windows-paden met spaties). Met **Test Root (Bewijs)** kun je die volledige controle op elk moment opnieuw draaien.
+6. Wil je een oudere `4.9.x` recovery-firmware (waarop het extra TSC-tabblad in *Instellingen* nog ontbreekt) daarna bijwerken naar bijv. `5.49.19` of `6.3.30`? Zet Toon via **Stop Servers & Ruim Test-VLAN/Wi-Fi Op** weer op je gewone thuis-Wi-Fi met internet, klik op **Update Toon Firmware (SSH)** en draai stap **1. Controleer Vereisten** (controleert SSH, vrije ruimte `/ >= 10 MB`, normale DNS, GitHub-internet, vereiste Toon-commando's incl. automatische `route`/`busybox`-fallback voor `ip`, en blokkeert optie `-f` op `< 4.16`). Klik daarna op **2. Start Update in PowerShell SSH**: kies bij een eerdere onderbreking `no` (schone start), vul bijv. `6.3.30` of `5.49.19` in, antwoord exact `yes` op alle 3 de bevestigingsvragen en geef na afloop `reboot`.
 7. Klik na afloop op **Stop Servers & Ruim Test-VLAN/Wi-Fi Op** zodat je router en Wi-Fi weer teruggaan naar de oude staat.
 - **Zelf-update:** Rechtsboven naast **Credits** controleert de app bij opstarten (of via **Check Update**) op nieuwe GitHub Releases en kan bij zowel `git clone`- als ZIP-installaties automatisch upgraden en herstarten.
 
@@ -109,7 +115,7 @@ Alle benodigde root-scripts in deze repo zijn herschreven in POSIX `sh` voor Bus
 - [toon_root/assets/tsc_helper.sh](toon_root/assets/tsc_helper.sh) — beknopte `/usr/bin/tsc`-daemon voor `/tmp/tsc.command` (ToonStore installatie/verwijdering, Toon 2 sensoren naar `/qmf/www/tsc/sensors`, SSH-firewallbewaking).
 - De overige binaire/statische assets in [toon_root/assets/](toon_root/assets/) zijn de twee `dropbear_*.ipk`-pakketten, `toonstore.tar.gz` (`5.2.3`), `freetoon.tar.gz` (`1.0.9`), `retoon.tar.gz` (`1.0.18`) en `cacert.pem`.
 
-Voor het draaien van de **47 unit tests**:
+Voor het draaien van de **54 unit- en contracttests**:
 
 ```powershell
 python -B -m unittest discover -s tests -v
