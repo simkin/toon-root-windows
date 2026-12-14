@@ -24,7 +24,17 @@ BLOCKED_DOMAINS = frozenset({"iot.eu-west-1.amazonaws.com", "iot.amazonaws.com"}
 INTERCEPT_DOMAIN = "feed.hae.int"
 SHORT_PAYLOAD_DOMAIN = "r.t"
 INTERCEPT_DOMAINS = frozenset({INTERCEPT_DOMAIN, SHORT_PAYLOAD_DOMAIN})
-TOON_TELEMETRY_DOMAINS = frozenset({"toon.eu", "quby.nl", "hae.int"})
+TOON_TELEMETRY_DOMAINS = frozenset({"toon.eu", "quby.nl", "hae.int", "quby.io"})
+ISOLATED_TOON_CLOUD_DOMAINS = frozenset(
+    {
+        "vpn.eneco.toon.eu",
+        "eneco.bd.toon.eu",
+        "bd.toon.eu",
+        "datalab.toon.eu",
+        "api.quby.io",
+        "quby.count.ly",
+    }
+)
 
 
 def _strip_local_search_suffix(host: str) -> str:
@@ -53,6 +63,14 @@ def is_toon_telemetry_domain(qname: str) -> bool:
     if not host:
         return False
     return any(host == dom or host.endswith(f".{dom}") for dom in TOON_TELEMETRY_DOMAINS)
+
+
+def is_isolated_toon_cloud_domain(qname: str) -> bool:
+    """Controleer of een domeinnaam een Toon-VPN/cloud-endpoint is dat lokaal geïsoleerd moet worden."""
+    host = _strip_local_search_suffix(qname)
+    if not host:
+        return False
+    return any(host == dom or host.endswith(f".{dom}") for dom in ISOLATED_TOON_CLOUD_DOMAINS)
 
 
 def is_self_loop_upstream(
@@ -186,7 +204,7 @@ def build_empty_reply(packet: bytes, query: DnsQuery, rcode: int = RCODE_NOERROR
 
 
 class LocalDNSServer:
-    """UDP DNS-server: stuurt feed.hae.int naar target_ip, blokkeert AWS IoT, forwardt overige queries."""
+    """UDP DNS-server: stuurt feed.hae.int/r.t naar target_ip, isoleert AWS IoT & Toon-cloud, forwardt overige queries."""
 
     def __init__(
         self,
@@ -201,12 +219,14 @@ class LocalDNSServer:
         on_aws_iot_fn: Callable[[str, str], None] | None = None,
         on_toon_other_dns_fn: Callable[[str, str], None] | None = None,
         local_ips: tuple[str, ...] | list[str] | None = None,
+        isolate_toon_cloud: bool = True,
     ):
         self.listen_ip = listen_ip
         self.listen_port = int(listen_port)
         self.target_ip = target_ip
         self.upstream_dns = upstream_dns
         self.upstream_timeout = float(upstream_timeout)
+        self.isolate_toon_cloud = bool(isolate_toon_cloud)
         self.log = log_fn
         self.on_toon_ip = on_toon_ip_fn
         self.on_feed_hit = on_feed_hit_fn
@@ -338,6 +358,26 @@ class LocalDNSServer:
         with self._lock:
             self._stats[key] = self._stats.get(key, 0) + 1
 
+    def _should_log_throttled(self, client_ip: str, qname: str, qtype: int, tag: str) -> bool:
+        if client_ip in ("127.0.0.1", self.target_ip):
+            return False
+        now = time.monotonic()
+        key = (client_ip, qname, qtype, tag)
+        with self._lock:
+            last_ts = self._logged_fwd.get(key, 0.0)
+            if now - last_ts >= 30.0:
+                self._logged_fwd[key] = now
+                return True
+        return False
+
+    def _notify_toon_other_dns(self, client_ip: str, qname: str) -> None:
+        if self.on_toon_other_dns is None:
+            return
+        try:
+            self.on_toon_other_dns(client_ip, qname)
+        except Exception:
+            pass
+
     def _process_packet(self, data: bytes, client_ip: str) -> bytes | None:
         self._inc_stat("total")
         try:
@@ -376,26 +416,24 @@ class LocalDNSServer:
                 self.log(f"DNS {client_ip} -> {qname} ({qtype_str}) => leeg NOERROR (geblokkeerd)")
                 return build_empty_reply(data, query, rcode=RCODE_NOERROR)
 
+            if self.isolate_toon_cloud and is_isolated_toon_cloud_domain(qname):
+                self._inc_stat("blocked")
+                should_log_iso = self._should_log_throttled(client_ip, qname, query.qtype, "isolated")
+                if should_log_iso:
+                    self._notify_toon_other_dns(client_ip, qname)
+                if query.qtype in (QTYPE_A, QTYPE_ANY):
+                    if should_log_iso:
+                        self.log(f"DNS {client_ip} -> {qname} ({qtype_str}) => 0.0.0.0 (Toon-cloud/VPN geïsoleerd)")
+                    return build_a_reply(data, query, "0.0.0.0", ttl=30)
+                if should_log_iso:
+                    self.log(f"DNS {client_ip} -> {qname} ({qtype_str}) => leeg NOERROR (Toon-cloud/VPN geïsoleerd)")
+                return build_empty_reply(data, query, rcode=RCODE_NOERROR)
+
             forwarded = self._forward_query(data)
             outcome = "ok" if forwarded is not None else "fail"
-            should_log_fwd = False
-            if client_ip not in ("127.0.0.1", self.target_ip):
-                now = time.monotonic()
-                fwd_key = (client_ip, qname, query.qtype, outcome)
-                with self._lock:
-                    last_ts = self._logged_fwd.get(fwd_key, 0.0)
-                    if now - last_ts >= 30.0:
-                        self._logged_fwd[fwd_key] = now
-                        should_log_fwd = True
-                if (
-                    should_log_fwd
-                    and self.on_toon_other_dns is not None
-                    and is_toon_telemetry_domain(qname)
-                ):
-                    try:
-                        self.on_toon_other_dns(client_ip, qname)
-                    except Exception:
-                        pass
+            should_log_fwd = self._should_log_throttled(client_ip, qname, query.qtype, outcome)
+            if should_log_fwd and is_toon_telemetry_domain(qname):
+                self._notify_toon_other_dns(client_ip, qname)
 
             if forwarded is not None:
                 self._inc_stat("forwarded")
@@ -437,7 +475,11 @@ class LocalDNSServer:
             needs_forward = False
             try:
                 q = parse_dns_query(data)
-                needs_forward = not is_intercept_domain(q.qname) and not is_blocked_domain(q.qname)
+                needs_forward = (
+                    not is_intercept_domain(q.qname)
+                    and not is_blocked_domain(q.qname)
+                    and not (self.isolate_toon_cloud and is_isolated_toon_cloud_domain(q.qname))
+                )
             except Exception:
                 needs_forward = False
 

@@ -21,13 +21,20 @@ ensure_ssh_firewall() {
         iptables -I INPUT -p tcp --dport 22 -j ACCEPT >/dev/null 2>&1
 }
 
+ensure_hosts_entries() {
+    [ -f /etc/hosts ] || : > /etc/hosts
+    if ! grep -q "127\.0\.0\.1.*localhost" /etc/hosts 2>/dev/null; then
+        printf '127.0.0.1\tlocalhost.localdomain\tlocalhost\t%s\n' "${HOSTNAME:-toon}" >> /etc/hosts
+    fi
+    grep -q "ping\.quby\.nl" /etc/hosts 2>/dev/null || printf '127.0.0.1\tping.quby.nl\n' >> /etc/hosts
+    grep -q "api\.quby\.io" /etc/hosts 2>/dev/null || printf '127.0.0.1\tapi.quby.io\n' >> /etc/hosts
+}
+
 ensure_qb2_safety() {
     if [ ! -s /etc/passwd ] && [ -s /root/toon_root_backup/passwd.bak ]; then
         cp /root/toon_root_backup/passwd.bak /etc/passwd
     fi
-    if ! grep -q "127\.0\.0\.1.*localhost" /etc/hosts 2>/dev/null; then
-        printf '127.0.0.1\tlocalhost.localdomain\tlocalhost\t%s\n' "${HOSTNAME:-toon}" >> /etc/hosts
-    fi
+    ensure_hosts_entries
 }
 
 restore_root_password() {
@@ -154,6 +161,7 @@ update_nxt_sensors() {
 # --- Main ---
 detect_arch
 ensure_ssh_firewall
+ensure_hosts_entries
 [ "$ARCH" = "qb2" ] && ensure_qb2_safety
 mkdir -p /mnt/data/tsc/appData
 

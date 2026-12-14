@@ -109,22 +109,64 @@ class DnsServerTests(unittest.TestCase):
         self.assertTrue(resp_fwd.endswith(socket.inet_aton("93.184.216.34")))
         self.assertEqual(other_toon_hits, [])
 
-        # 6. Niet-onderschepte Toon/Quby-domeinen triggeren on_toon_other_dns_fn
-        for idx, toon_dom in enumerate(("vpn.eneco.toon.eu.lan", "ping.quby.nl"), start=0x5556):
-            resp_t = srv._process_packet(_make_dns_query(toon_dom, QTYPE_A, idx), "192.168.99.77")
+        # 6. Toon-VPN/cloud-domeinen worden lokaal geïsoleerd naar 0.0.0.0; ping.quby.nl/time.quby.nl blijven normaal forwarden
+        fwd_calls: list[str] = []
+
+        def tracked_forward(raw: bytes) -> bytes:
+            q = parse_dns_query(raw)
+            fwd_calls.append(q.qname)
+            return build_a_reply(raw, q, "93.184.216.34", ttl=60)
+
+        srv._forward_query = tracked_forward  # type: ignore[method-assign]
+        for idx, iso_dom in enumerate(("vpn.eneco.toon.eu.lan", "eneco.bd.toon.eu"), start=0x5556):
+            resp_t = srv._process_packet(_make_dns_query(iso_dom, QTYPE_A, idx), "192.168.99.77")
             assert resp_t is not None
+            self.assertTrue(resp_t.endswith(socket.inet_aton("0.0.0.0")))
+        self.assertEqual(fwd_calls, [])
+
+        for idx, fwd_dom in enumerate(("ping.quby.nl", "time.quby.nl"), start=0x5558):
+            resp_t = srv._process_packet(_make_dns_query(fwd_dom, QTYPE_A, idx), "192.168.99.77")
+            assert resp_t is not None
+            self.assertTrue(resp_t.endswith(socket.inet_aton("93.184.216.34")))
+        self.assertEqual(fwd_calls, ["ping.quby.nl", "time.quby.nl"])
         self.assertEqual(
             other_toon_hits,
-            [("192.168.99.77", "vpn.eneco.toon.eu.lan"), ("192.168.99.77", "ping.quby.nl")],
+            [
+                ("192.168.99.77", "vpn.eneco.toon.eu.lan"),
+                ("192.168.99.77", "eneco.bd.toon.eu"),
+                ("192.168.99.77", "ping.quby.nl"),
+                ("192.168.99.77", "time.quby.nl"),
+            ],
         )
+
+        # Herhaalde query binnen 30s blijft 0.0.0.0 teruggeven zonder callback/log te spammen
+        resp_repeat = srv._process_packet(_make_dns_query("vpn.eneco.toon.eu.lan", QTYPE_A, 0x5560), "192.168.99.77")
+        assert resp_repeat is not None
+        self.assertTrue(resp_repeat.endswith(socket.inet_aton("0.0.0.0")))
+        self.assertEqual(len(other_toon_hits), 4)
 
         stats = srv.get_stats()
         self.assertEqual(stats["feed"], 5)
-        self.assertEqual(stats["blocked"], 2)
+        self.assertEqual(stats["blocked"], 5)
         self.assertEqual(stats["forwarded"], 3)
         self.assertEqual(stats["errors"], 1)
         self.assertEqual(len(aws_hits), 2)
         self.assertTrue(any("doorgestuurd naar 1.1.1.1" in ln for ln in logs))
+        self.assertTrue(any("Toon-cloud/VPN geïsoleerd" in ln for ln in logs))
+
+        # 7. Met isolate_toon_cloud=False wordt vpn.eneco.toon.eu wel geforward
+        srv_fwd = LocalDNSServer(
+            listen_ip="127.0.0.1",
+            target_ip="192.168.99.50",
+            upstream_dns="1.1.1.1",
+            log_fn=lambda _: None,
+            on_toon_ip_fn=lambda _: None,
+            isolate_toon_cloud=False,
+        )
+        srv_fwd._forward_query = fake_forward  # type: ignore[method-assign]
+        resp_vpn_fwd = srv_fwd._process_packet(_make_dns_query("vpn.eneco.toon.eu", QTYPE_A, 0x5561), "192.168.99.77")
+        assert resp_vpn_fwd is not None
+        self.assertTrue(resp_vpn_fwd.endswith(socket.inet_aton("93.184.216.34")))
 
     def test_start_and_stop_lifecycle_binds_and_joins_cleanly(self):
         srv = LocalDNSServer(

@@ -147,9 +147,26 @@ class HttpServersTests(unittest.TestCase):
         self.assertIn("install_extra_ui_app", asset_bytes["toon_apply_root.sh"].decode("utf-8"))
         self.assertIn("trigger_extra_ui_switch", asset_bytes["toon_apply_root.sh"].decode("utf-8"))
         self.assertIn("update_nxt_sensors", asset_bytes["tsc_helper.sh"].decode("utf-8"))
+        self.assertIn("ensure_hosts_entries", asset_bytes["tsc_helper.sh"].decode("utf-8"))
         self.assertIn(b"BEGIN CERTIFICATE", asset_bytes["cacert.pem"])
         self.assertEqual(asset_bytes["freetoon-version.txt"].decode("utf-8").strip(), "1.0.9")
         self.assertEqual(asset_bytes["retoon-version.txt"].decode("utf-8").strip(), "1.0.18")
+
+        # Host-guard: '/' voor ping.quby.nl/vpn.eneco.toon.eu/feed.hae.int geeft 404 en markeert geen payload_delivered
+        rt_host = ToonRootRuntime(
+            laptop_ip="192.168.8.165",
+            payload_port=80,
+            payload_cmd="true",
+            log_fn=lambda _: None,
+            status_fn=lambda _: None,
+        )
+        for bad_host in ("ping.quby.nl", "vpn.eneco.toon.eu", "feed.hae.int:80"):
+            hcode, _, _, hasset = rt_host.build_payload_response("/", host_header=bad_host)
+            self.assertEqual(hcode, 404)
+            self.assertEqual(hasset, "__ignored__")
+        ok_code, _, _, ok_asset = rt_host.build_payload_response("/", host_header="r.t")
+        self.assertEqual(ok_code, 200)
+        self.assertIsNone(ok_asset)
 
         # Firmware resources-<arch>-<ver>.zip cache/proxy test + ongeldige bestandsnamen blokkeren
         with tempfile.TemporaryDirectory() as tmpdir, patch(

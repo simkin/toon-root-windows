@@ -78,8 +78,13 @@ MAX_LOG_LINES = 2000
 UPDATE_ROOTED_URL = "https://raw.githubusercontent.com/ToonSoftwareCollective/update-rooted/main/update-rooted.sh"
 
 
-def build_firmware_update_remote_cmd(mode: str = "upgrade", *, ip_fallback: str = "none") -> str:
-    """Bouw het remote SSH-commando voor update-rooted.sh; voeg alleen een ip-wrapper toe indien ip ontbreekt."""
+def build_firmware_update_remote_cmd(
+    mode: str = "upgrade",
+    *,
+    ip_fallback: str = "none",
+    vpn_pin_ip: str = "",
+) -> str:
+    """Bouw het remote SSH-commando voor update-rooted.sh; voeg alleen een ip-wrapper/VPN-pin toe indien nodig."""
     flag = " -f" if mode == "fix" else ""
     base_path = "/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
     # Dropbear non-login SSH-exec laadt /etc/profile niet (mist /sbin:/usr/sbin).
@@ -98,10 +103,16 @@ def build_firmware_update_remote_cmd(mode: str = "upgrade", *, ip_fallback: str 
     else:
         shim = ""
         run_path = base_path
+    pin_cmd = ""
+    clean_vpn_ip = (vpn_pin_ip or "").strip()
+    if mode == "upgrade" and is_valid_ipv4(clean_vpn_ip):
+        # Toon overschrijft /etc/hosts bij elke reboot; pin een werkend TCP/443 IP vlak voor OpenVPN start.
+        pin_cmd = f"sed -i /vpn\\.eneco/d /etc/hosts;echo '{clean_vpn_ip} vpn.eneco.toon.eu'>>/etc/hosts;"
     return (
         f"[ -f /etc/profile ]&&. /etc/profile >/dev/null 2>&1;"
         f"{shim}"
         f"export PATH={run_path};"
+        f"{pin_cmd}"
         f"curl -fNks {UPDATE_ROOTED_URL} -o /root/update-rooted.sh"
         f"&&chmod +x /root/update-rooted.sh&&sh /root/update-rooted.sh{flag}"
     )
@@ -3558,6 +3569,26 @@ class ToonRootGUI:
                             "[OK] Vereiste Toon firmware-tools aanwezig (ip, openvpn, iptables, wget, unzip, curl, awk)."
                         )
 
+                if proof.vpn_checked:
+                    if proof.vpn_working_ip and proof.vpn_dead_count > 0:
+                        lines.append(
+                            f"[OK] vpn.eneco.toon.eu: {proof.vpn_working_count}/{proof.vpn_total_ips} AWS-IP's bereikbaar op TCP/443 "
+                            f"({proof.vpn_dead_count} dood — pint {proof.vpn_working_ip} vlak voor de update in /etc/hosts)."
+                        )
+                    elif proof.vpn_working_ip:
+                        lines.append(
+                            f"[OK] vpn.eneco.toon.eu: alle {proof.vpn_total_ips} AWS-IP's bereikbaar op TCP/443."
+                        )
+                    elif proof.vpn_total_ips > 0:
+                        lines.append(
+                            f"[LET OP] vpn.eneco.toon.eu: 0/{proof.vpn_total_ips} AWS-IP's bereikbaar op TCP/443 vanaf deze pc — "
+                            "als Eneco's VPN ook vanaf Toon onbereikbaar is, kan OpenVPN in update-rooted.sh blijven hangen."
+                        )
+                    elif proof.vpn_error:
+                        lines.append(
+                            f"[INFO] Kon vpn.eneco.toon.eu niet vooraf testen ({proof.vpn_error})."
+                        )
+
         can_proceed = proof.root_login_ok and len(blockers) == 0
         return can_proceed, lines, blockers
 
@@ -3781,10 +3812,12 @@ class ToonRootGUI:
         ).pack(anchor="w", pady=(0, 8))
 
         info_txt = (
-            "Veiligheidschecks worden vooraf uitgevoerd (SSH root, vrije ruimte, internet, Toon-commando's en lokale servers):\n"
+            "Veiligheidschecks worden vooraf uitgevoerd (SSH root, vrije ruimte, internet, Toon-commando's, VPN-IP's en lokale servers):\n"
             "1) Zet Toon op normaal internet/Wi-Fi (thuis-Wi-Fi) en vul Toon's IP in (Instellingen -> Internet). "
             "Bij een travelrouter eerst DHCP DNS op automatisch + WAN aan zetten.\n"
-            "2) In PowerShell straks: vraagt hij bij eerdere afbreking om 'resume/restart', kies 'no'. Kies bijv. 6.3.30 of 5.49.19, "
+            "2) Deze tool test vpn.eneco.toon.eu op TCP/443 en pint vlak voor update-rooted.sh automatisch een werkend IP in /etc/hosts "
+            "(zodat OpenVPN niet blijft hangen op dode AWS-IP's; Toon wist /etc/hosts bij elke reboot).\n"
+            "3) In PowerShell straks: vraagt hij bij eerdere afbreking om 'resume/restart', kies 'no'. Kies bijv. 6.3.30 of 5.49.19, "
             "antwoord exact 'yes' (geen 'y'/'ja') op de 3 vragen en typ pas na afloop 'reboot' (stroom NIET loshalen!)."
         )
         ttk.Label(wrap, text=info_txt, justify="left", wraplength=700, foreground="#1e293b").pack(
@@ -3845,15 +3878,13 @@ class ToonRootGUI:
         )
         pre_box.pack(fill="both", expand=True)
 
-        verified_state: dict[str, object] = {"ok": False, "ip": "", "mode": "", "ip_fallback": "none"}
+        verified_state: dict[str, object] = {"ok": False, "ip": "", "mode": "", "ip_fallback": "none", "vpn_pin_ip": ""}
 
         def _build_remote_cmd() -> str:
-            fb = (
-                str(verified_state.get("ip_fallback") or "none")
-                if verified_state.get("ok") and verified_state.get("ip") == fw_ip_var.get().strip()
-                else "none"
-            )
-            return build_firmware_update_remote_cmd(mode_var.get(), ip_fallback=fb)
+            is_cur = bool(verified_state.get("ok") and verified_state.get("ip") == fw_ip_var.get().strip())
+            fb = str(verified_state.get("ip_fallback") or "none") if is_cur else "none"
+            vpn_pin = str(verified_state.get("vpn_pin_ip") or "") if is_cur else ""
+            return build_firmware_update_remote_cmd(mode_var.get(), ip_fallback=fb, vpn_pin_ip=vpn_pin)
 
         def _update_stop_btn_state() -> None:
             running = bool(
@@ -3916,7 +3947,15 @@ class ToonRootGUI:
                         if ("ip" in proof.missing_fw_tools and mode_var.get() == "upgrade")
                         else "none"
                     )
-                    verified_state.update({"ok": True, "ip": ip, "mode": mode_var.get(), "ip_fallback": use_fb})
+                    verified_state.update(
+                        {
+                            "ok": True,
+                            "ip": ip,
+                            "mode": mode_var.get(),
+                            "ip_fallback": use_fb,
+                            "vpn_pin_ip": (proof.vpn_working_ip if proof.vpn_dead_count > 0 else ""),
+                        }
+                    )
                     btn_launch.configure(state="normal", style="Primary.TButton")
                     pre_status_var.set(
                         f"VEILIG OM TE STARTEN ({proof.arch or '?'} {proof.firmware or '?'}, "
@@ -3931,7 +3970,11 @@ class ToonRootGUI:
                     pre_status_lbl.configure(bg="#fee2e2", fg="#991b1b", highlightbackground="#fca5a5")
 
             def _worker() -> None:
-                res = run_toon_ssh_probe(ip, check_internet=require_inet)
+                res = run_toon_ssh_probe(
+                    ip,
+                    check_internet=require_inet,
+                    check_vpn=(mode_var.get() == "upgrade"),
+                )
                 self._safe_ui(lambda r=res: _apply_precheck(r))
 
             threading.Thread(target=_worker, name="ToonPreUpdateCheck", daemon=True).start()
@@ -4014,8 +4057,13 @@ class ToonRootGUI:
             "• Ga op de Toon naar: Menu -> Instellingen -> Software.\n"
             "• Komen er wél DNS-queries binnen op feed.hae.int maar géén verkeer op poort 31080?\n"
             "  Haal tijdelijk internet/WAN van je router los of blokkeer TCP/443 en TCP/8883 voor de Toon.\n\n"
-            "2. Niet-geactiveerde Toon (Activatiewizard / Installatie Wizard)\n"
-            "• Verbind de Toon met het test-Wi-Fi en wacht tot de knop 'Activeren' actief wordt.\n"
+            "2. Niet-geactiveerde Toon (Activatiewizard / Installatie Wizard, ook onder 5.49.16)\n"
+            "• Gebruik de ingebouwde DNS van deze tool (geen losse Pi-hole die alleen feed.hae.int doorzet): "
+            "deze app isoleert automatisch ook vpn.eneco.toon.eu, eneco.bd.toon.eu en AWS IoT.\n"
+            "• Eneco heeft officiële activatie voor oudere firmware (< 5.49.16, zoals 4.17.11) afgesloten, maar ons lokale "
+            "Service Center (:31080) handelt de activatiewizard volledig offline af.\n"
+            "• Verbind de Toon met het test-Wi-Fi en wacht tot de knop 'Activeren' actief wordt (blijft hij grijs? "
+            "Klik op 'Windows Firewall Openzetten', haal evt. WAN/internet van de testrouter los of doe op Toon 2 eerst recovery naar 4.9.x).\n"
             "• Tik op Activeren en vul een willekeurige 10-teken activatiecode in (bijv. 1234567890).\n"
             "  Mislukt het de eerste keer? Probeer opnieuw totdat het lege-instellingen scherm verschijnt.\n"
             "• Accepteer de lege instellingen.\n"

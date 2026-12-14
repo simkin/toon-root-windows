@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 from toon_root.network_utils import (
     TOON_SSH_LEGACY_OPTS,
     ToonRootProof,
+    VpnEndpointProbeResult,
     check_windows_firewall_rules,
     ensure_toon_ssh_config,
     find_free_port,
@@ -19,6 +20,7 @@ from toon_root.network_utils import (
     parse_payload_port,
     parse_port,
     probe_ssh_banner,
+    probe_vpn_eneco_endpoints,
     resolve_bind_ip,
     resolve_dns_bind_ip,
     run_toon_ssh_probe,
@@ -350,6 +352,37 @@ class NetworkUtilsTests(unittest.TestCase):
             b_ok, b_txt = probe_ssh_banner("192.168.8.171")
         self.assertTrue(b_ok)
         self.assertEqual(b_txt, "SSH-2.0-dropbear_2014.66")
+
+    def test_probe_vpn_eneco_endpoints_selects_working_ip_and_handles_dead_ips(self):
+        fake_infos = [
+            (2, 1, 6, "", ("3.248.0.1", 443)),
+            (2, 1, 6, "", ("3.248.171.25", 443)),
+            (2, 1, 6, "", ("3.248.0.1", 443)),  # duplicaat
+        ]
+
+        def fake_conn(addr, timeout=1.5):
+            if addr[0] == "3.248.171.25":
+                cm = MagicMock()
+                cm.__enter__.return_value = MagicMock()
+                return cm
+            raise TimeoutError("timed out")
+
+        with patch("toon_root.network_utils.socket.getaddrinfo", return_value=fake_infos), patch(
+            "toon_root.network_utils.socket.create_connection", side_effect=fake_conn
+        ):
+            res = probe_vpn_eneco_endpoints()
+        self.assertIsInstance(res, VpnEndpointProbeResult)
+        self.assertTrue(res.checked)
+        self.assertEqual(res.total_ips, 2)
+        self.assertEqual(res.working_ips, ("3.248.171.25",))
+        self.assertEqual(res.dead_ips, ("3.248.0.1",))
+        self.assertEqual(res.fastest_ip, "3.248.171.25")
+
+        with patch("toon_root.network_utils.socket.getaddrinfo", side_effect=OSError("dns failed")):
+            err_res = probe_vpn_eneco_endpoints()
+        self.assertTrue(err_res.checked)
+        self.assertEqual(err_res.fastest_ip, "")
+        self.assertIn("dns failed", err_res.error)
 
         from toon_root.network_utils import _to_windows_short_path
 

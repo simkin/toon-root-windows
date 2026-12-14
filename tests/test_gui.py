@@ -748,6 +748,34 @@ class GuiAndSelfTestTests(unittest.TestCase):
                     gui2.use_1_1_inject_var.set(False)
                     gui2._load_settings()
                     self.assertTrue(gui2.use_1_1_inject_var.get())
+
+                    # Firmware-update precheck-rapport toont vpn.eneco.toon.eu pin-status
+                    from toon_root.network_utils import ToonRootProof
+
+                    ok_go, lines_vpn, blockers_vpn = gui2._format_root_proof_report(
+                        ToonRootProof(
+                            toon_ip="192.168.1.50",
+                            ssh_reachable=True,
+                            root_login_ok=True,
+                            uid="0",
+                            arch="nxt",
+                            firmware="4.17.11",
+                            root_free_kb=40960,
+                            internet_ok=True,
+                            tools_checked=True,
+                            vpn_checked=True,
+                            vpn_total_ips=28,
+                            vpn_working_ip="3.248.171.25",
+                            vpn_working_count=14,
+                            vpn_dead_count=14,
+                        ),
+                        require_internet=True,
+                        servers_running=False,
+                        update_mode="upgrade",
+                    )
+                    self.assertTrue(ok_go)
+                    self.assertEqual(blockers_vpn, [])
+                    self.assertTrue(any("3.248.171.25" in ln and "14/28" in ln for ln in lines_vpn))
                 finally:
                     gui2._on_close()
 

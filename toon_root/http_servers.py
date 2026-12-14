@@ -15,7 +15,7 @@ from typing import Callable
 
 import requests
 
-from toon_root.dns_server import SHORT_PAYLOAD_DOMAIN
+from toon_root.dns_server import INTERCEPT_DOMAIN, SHORT_PAYLOAD_DOMAIN, is_toon_telemetry_domain
 from toon_root.protocol import (
     make_activation_info_response,
     make_check_firmware,
@@ -662,9 +662,14 @@ class ToonRootRuntime:
                 pass
         return None
 
-    def build_payload_response(self, path: str) -> tuple[int, str, bytes, str | None]:
+    def build_payload_response(self, path: str, host_header: str = "") -> tuple[int, str, bytes, str | None]:
         """Bouw HTTP-response voor /payload.sh of lokaal gebundelde /assets/* bestanden."""
         clean_path = (path or "/").split("?", 1)[0]
+        host_only = (host_header or "").split(":", 1)[0].strip().rstrip(".").lower()
+        if clean_path in ("", "/") and host_only and (
+            host_only == INTERCEPT_DOMAIN or is_toon_telemetry_domain(host_only)
+        ):
+            return 404, "text/plain; charset=utf-8", b"Not Found", "__ignored__"
         if clean_path.startswith("/assets/"):
             asset_name = clean_path[len("/assets/") :]
             if RESOURCE_ZIP_RE.match(asset_name):
@@ -775,7 +780,7 @@ class ToonRootRuntime:
             ua = (handler.headers.get("User-Agent") or "").strip()
             host_hdr = (handler.headers.get("Host") or "").strip()
             srv_port = getattr(handler.server, "server_port", None)
-            code, ctype, data, asset_name = runtime.build_payload_response(handler.path)
+            code, ctype, data, asset_name = runtime.build_payload_response(handler.path, host_header=host_hdr)
             try:
                 handler.send_response(code)
                 handler.send_header("Content-Type", ctype)

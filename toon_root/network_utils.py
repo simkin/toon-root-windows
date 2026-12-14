@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import ctypes
 import ipaddress
@@ -13,6 +14,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import time
 
 
 def is_valid_ipv4(value: str) -> bool:
@@ -504,8 +506,80 @@ class ToonRootProof:
     tools_checked: bool = False
     missing_fw_tools: tuple[str, ...] = ()
     ip_fallback: str = "none"
+    vpn_checked: bool = False
+    vpn_total_ips: int = 0
+    vpn_working_ip: str = ""
+    vpn_working_count: int = 0
+    vpn_dead_count: int = 0
+    vpn_error: str = ""
     raw_output: str = ""
     error: str = ""
+
+
+@dataclass(frozen=True)
+class VpnEndpointProbeResult:
+    """Resultaat van DNS-resolutie en TCP/443-bereikbaarheid van vpn.eneco.toon.eu."""
+
+    checked: bool = False
+    total_ips: int = 0
+    working_ips: tuple[str, ...] = ()
+    dead_ips: tuple[str, ...] = ()
+    fastest_ip: str = ""
+    error: str = ""
+
+
+def probe_vpn_eneco_endpoints(
+    host: str = "vpn.eneco.toon.eu",
+    port: int = 443,
+    timeout: float = 1.5,
+    max_ips: int = 32,
+) -> VpnEndpointProbeResult:
+    """Resolveer vpn.eneco.toon.eu en test welke IP's echt op TCP/443 reageren."""
+    try:
+        infos = socket.getaddrinfo(host, int(port), socket.AF_INET, socket.SOCK_STREAM)
+    except OSError as exc:
+        return VpnEndpointProbeResult(checked=True, error=str(exc))
+
+    unique_ips: list[str] = []
+    seen: set[str] = set()
+    for info in infos:
+        sockaddr = info[4] if len(info) > 4 else ()
+        ip = sockaddr[0] if sockaddr else ""
+        if ip and is_valid_ipv4(ip) and ip not in seen:
+            seen.add(ip)
+            unique_ips.append(ip)
+            if len(unique_ips) >= max(1, int(max_ips)):
+                break
+
+    if not unique_ips:
+        return VpnEndpointProbeResult(checked=True, error=f"Geen IPv4-adressen gevonden voor {host}")
+
+    def _test_ip(candidate_ip: str) -> tuple[str, bool, float]:
+        t0 = time.monotonic()
+        try:
+            with socket.create_connection((candidate_ip, int(port)), timeout=float(timeout)):
+                return candidate_ip, True, time.monotonic() - t0
+        except OSError:
+            return candidate_ip, False, float("inf")
+
+    working: list[tuple[str, float]] = []
+    dead: list[str] = []
+    with ThreadPoolExecutor(max_workers=min(12, len(unique_ips)), thread_name_prefix="ToonVpnProbe") as pool:
+        for ip_addr, ok, elapsed in pool.map(_test_ip, unique_ips):
+            if ok:
+                working.append((ip_addr, elapsed))
+            else:
+                dead.append(ip_addr)
+
+    working.sort(key=lambda item: item[1])
+    working_ips = tuple(ip_addr for ip_addr, _ in working)
+    return VpnEndpointProbeResult(
+        checked=True,
+        total_ips=len(unique_ips),
+        working_ips=working_ips,
+        dead_ips=tuple(dead),
+        fastest_ip=working_ips[0] if working_ips else "",
+    )
 
 
 def resolve_ssh_executable() -> str | None:
@@ -600,6 +674,7 @@ def run_toon_ssh_probe(
     toon_ip: str,
     *,
     check_internet: bool = False,
+    check_vpn: bool = False,
     timeout: float = 10.0,
 ) -> ToonRootProof:
     """Log niet-interactief als root in op Toon (met wachtwoord 'toon') en verzamel bewijs."""
@@ -718,6 +793,10 @@ def run_toon_ssh_probe(
     inet_val = kv.get("INET")
     inet_bool = None if inet_val is None else (inet_val == "ok")
 
+    vpn_res = VpnEndpointProbeResult()
+    if root_ok and check_internet and check_vpn:
+        vpn_res = probe_vpn_eneco_endpoints()
+
     return ToonRootProof(
         toon_ip=ip,
         ssh_reachable=True,
@@ -738,6 +817,12 @@ def run_toon_ssh_probe(
         tools_checked=tools_checked,
         missing_fw_tools=missing_fw_tools,
         ip_fallback=ip_fallback,
+        vpn_checked=vpn_res.checked,
+        vpn_total_ips=vpn_res.total_ips,
+        vpn_working_ip=vpn_res.fastest_ip,
+        vpn_working_count=len(vpn_res.working_ips),
+        vpn_dead_count=len(vpn_res.dead_ips),
+        vpn_error=vpn_res.error,
         raw_output=stdout.strip(),
         error=err_msg,
     )

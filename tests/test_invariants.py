@@ -48,21 +48,26 @@ class ContractAndBoundaryInvariantTests(unittest.TestCase):
         self.assertLessEqual(len(probe_fw_tools), 400)
         for mode in ("upgrade", "fix"):
             for fb in ("none", "busybox", "route"):
-                fw_cmd = build_firmware_update_remote_cmd(mode, ip_fallback=fb)
-                self.assertLessEqual(len(fw_cmd), 600)
-                self.assertNotIn("$", fw_cmd)
-                self.assertNotIn("%", fw_cmd)
-                self.assertNotIn('"', fw_cmd)
-                self.assertNotIn("`", fw_cmd)
-                self.assertIn("PATH=", fw_cmd)
-                if fb == "none":
-                    self.assertNotIn("/tmp/tb", fw_cmd)
-                else:
-                    self.assertIn("/tmp/tb", fw_cmd)
-                if mode == "fix":
-                    self.assertTrue(fw_cmd.endswith("update-rooted.sh -f"))
-                else:
-                    self.assertTrue(fw_cmd.endswith("update-rooted.sh"))
+                for vpn_ip in ("", "3.248.171.25", "255.255.255.255", "bad;rm -rf /"):
+                    fw_cmd = build_firmware_update_remote_cmd(mode, ip_fallback=fb, vpn_pin_ip=vpn_ip)
+                    self.assertLessEqual(len(fw_cmd), 600)
+                    self.assertNotIn("$", fw_cmd)
+                    self.assertNotIn("%", fw_cmd)
+                    self.assertNotIn('"', fw_cmd)
+                    self.assertNotIn("`", fw_cmd)
+                    self.assertIn("PATH=", fw_cmd)
+                    if fb == "none":
+                        self.assertNotIn("/tmp/tb", fw_cmd)
+                    else:
+                        self.assertIn("/tmp/tb", fw_cmd)
+                    if mode == "upgrade" and vpn_ip in ("3.248.171.25", "255.255.255.255"):
+                        self.assertIn(f"{vpn_ip} vpn.eneco.toon.eu", fw_cmd)
+                    else:
+                        self.assertNotIn("vpn.eneco.toon.eu", fw_cmd)
+                    if mode == "fix":
+                        self.assertTrue(fw_cmd.endswith("update-rooted.sh -f"))
+                    else:
+                        self.assertTrue(fw_cmd.endswith("update-rooted.sh"))
 
     def test_shell_scripts_and_rendered_payloads_have_lf_only_and_no_bashisms(self):
         bashism_patterns = (
@@ -184,7 +189,7 @@ class ContractAndBoundaryInvariantTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell & 8.3 short-path contracttests")
     def test_windows_powershell_ssh_quoting_and_short_path_with_spaces(self):
-        remote_cmd = build_firmware_update_remote_cmd("upgrade")
+        remote_cmd = build_firmware_update_remote_cmd("upgrade", ip_fallback="route", vpn_pin_ip="3.248.171.25")
         q = chr(34)
         py_exe = _to_windows_short_path(Path(sys.executable))
         ps_cmd = (
