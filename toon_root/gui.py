@@ -2398,7 +2398,10 @@ class ToonRootGUI:
             (
                 "warn",
                 "• Belangrijk: laat een eventuele Secundaire DNS-server LEEG (of zet daar ook "
-                f"{laptop_ip} neer), anders valt Toon terug op de router/internet-DNS en werkt de root niet!\n\n",
+                f"{laptop_ip} neer), anders valt Toon terug op de router/internet-DNS en werkt de root niet!\n"
+                "• Gebruik voor de Toon géén eigen Pi-hole, AdGuard Home of andere losse DNS-server: de ingebouwde DNS "
+                "van deze app is essentieel (hij regelt naast feed.hae.int ook het korte r.t-adres, blokkeert Eneco-VPN/AWS IoT "
+                "en herkent live het IP en de firmwarestatus van je Toon).\n\n",
             ),
             ("normal", "• Kan jouw router geen aparte DNS per gast-Wi-Fi instellen? Pas dan tijdelijk de DHCP DNS op je hoofd-LAN aan naar "),
             ("code", f"{laptop_ip}"),
