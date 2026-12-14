@@ -4,6 +4,10 @@ Een Windows-tool waarmee je een **Eneco Toon 1 (`qb2`)** of **Toon 2 (`nxt`)** v
 
 De app draait tijdelijk een lokale DNS-server (`UDP/53`) en een nagebootst Service Center (`TCP/31080`) op je laptop, zet desgewenst automatisch een apart test-VLAN en Wi-Fi op via je UniFi-router, en levert daarna SSH (`dropbear`) en root-aanpassingen rechtstreeks vanaf je eigen machine.
 
+> **Ondersteunde firmwareversies:** De tool ondersteunt in principe **alle Toon-firmwareversies (`4.x`, `5.x` en `6.x`)** — zowel al-geactiveerde als niet-geactiveerde Toons, inclusief oudere firmware **onder `5.49.16`** (zoals `4.17.11`) waarop Eneco de officiële activatie heeft afgesloten (de ingebouwde DNS en het lokale Service Center handelen activatie en payload-levering lokaal af).
+> - **Toon 2 (`nxt`) op `5.xx.100` of geblokkeerde `5.x`:** via de ingebouwde factory recovery naar `4.9.x` is elke Toon 2 alsnog te rooten (en daarna via **Update Toon Firmware (SSH)** weer bij te werken naar bijv. `5.49.19` of `6.3.30`).
+> - **Toon 1 (`qb2`) op geblokkeerde `5.x` / `5.xx.100`:** de tool probeert altijd eerst de software-route; mocht die firmwareversie op Toon 1 `GetUpgrade` blokkeren (Toon 1 heeft geen `4.9.x`-recoveryknop), dan is `ToonRooter` (serieel) nodig.
+
 ---
 
 ## Screenshots
